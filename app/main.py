@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QStandardPaths
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from app.database.connection import Database
+from app.database.repositories import InvoiceRepository
+from app.services.image_service import ImageService
+from app.ui.main_window import MainWindow
+
+
+def resolve_data_dir() -> Path:
+    override = os.environ.get("INVOICE_APP_DATA_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+
+
+def load_stylesheet(app: QApplication) -> None:
+    style_path = Path(__file__).parent / "resources" / "styles" / "app.qss"
+    if style_path.is_file():
+        app.setStyleSheet(style_path.read_text(encoding="utf-8"))
+
+
+def create_main_window(data_dir: Path | None = None) -> MainWindow:
+    resolved_dir = data_dir or resolve_data_dir()
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    database = Database(resolved_dir / "invoice_manager.sqlite3")
+    database.initialize()
+    repository = InvoiceRepository(database)
+    image_service = ImageService(resolved_dir, repository)
+    return MainWindow(repository, image_service)
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setOrganizationName("InternalTools")
+    app.setApplicationName("InvoiceManager")
+    app.setApplicationDisplayName("Quản lý hóa đơn")
+    load_stylesheet(app)
+    try:
+        window = create_main_window()
+    except Exception as error:
+        QMessageBox.critical(None, "Không thể khởi động", f"Không thể chuẩn bị dữ liệu ứng dụng:\n{error}")
+        return 1
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

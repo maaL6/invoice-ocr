@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.database.connection import Database
+from app.database.repositories import InvoiceRepository
+from app.domain.invoice import InvoiceItem
+
+
+class InvoiceRepositoryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        database = Database(Path(self.temp_dir.name) / "test.sqlite3")
+        database.initialize()
+        self.repository = InvoiceRepository(database)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_create_save_open_and_delete_invoice(self) -> None:
+        invoice = self.repository.create()
+        updated = invoice.with_updates(document_number="HD-001", seller="Công ty A")
+        saved = self.repository.save(updated)
+
+        loaded = self.repository.get(invoice.id)
+        self.assertIsNotNone(loaded)
+        self.assertEqual("HD-001", loaded.document_number)
+        self.assertEqual("Công ty A", loaded.seller)
+        self.assertEqual(saved.updated_at, loaded.updated_at)
+
+        self.assertTrue(self.repository.delete(invoice.id))
+        self.assertIsNone(self.repository.get(invoice.id))
+
+    def test_migration_is_idempotent(self) -> None:
+        self.repository.database.initialize()
+        self.repository.database.initialize()
+        self.assertEqual([], self.repository.list_all())
+
+    def test_replace_and_reload_invoice_items(self) -> None:
+        invoice = self.repository.create()
+        items = [
+            InvoiceItem(
+                id="item-1",
+                invoice_id=invoice.id,
+                line_number=1,
+                description="Bu lông M8",
+                product_code="BL-M8",
+                unit="cái",
+                requested_quantity="10",
+                actual_quantity="8",
+                unit_price="2500",
+                amount="20000",
+            )
+        ]
+
+        self.repository.replace_items(invoice.id, items)
+        loaded = self.repository.list_items(invoice.id)
+
+        self.assertEqual(1, len(loaded))
+        self.assertEqual("Bu lông M8", loaded[0].description)
+        self.assertEqual("8", loaded[0].actual_quantity)
+        self.assertEqual("20000", loaded[0].amount)
+
+
+if __name__ == "__main__":
+    unittest.main()

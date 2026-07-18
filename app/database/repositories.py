@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+from dataclasses import asdict
+from uuid import uuid4
+
+from app.database.connection import Database
+from app.domain.invoice import Invoice, InvoiceImage, InvoiceItem, utc_now
+
+
+class InvoiceRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def create(self, invoice: Invoice | None = None) -> Invoice:
+        invoice = invoice or Invoice.new()
+        values = asdict(invoice)
+        with self.database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO invoices (
+                    id, document_type, document_number, document_date, seller,
+                    receiver, address, tax_code, creator, notes, status,
+                    created_at, updated_at
+                ) VALUES (
+                    :id, :document_type, :document_number, :document_date, :seller,
+                    :receiver, :address, :tax_code, :creator, :notes, :status,
+                    :created_at, :updated_at
+                )
+                """,
+                values,
+            )
+            connection.execute(
+                "INSERT INTO edit_history(invoice_id, action, created_at) VALUES (?, 'created', ?)",
+                (invoice.id, invoice.created_at),
+            )
+        return invoice
+
+    def get(self, invoice_id: str) -> Invoice | None:
+        with self.database.connect() as connection:
+            row = connection.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+        return self._invoice_from_row(row) if row else None
+
+    def list_all(self) -> list[Invoice]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM invoices ORDER BY updated_at DESC, created_at DESC"
+            ).fetchall()
+        return [self._invoice_from_row(row) for row in rows]
+
+    def save(self, invoice: Invoice) -> Invoice:
+        saved = invoice.with_updates()
+        values = asdict(saved)
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoices SET
+                    document_type=:document_type,
+                    document_number=:document_number,
+                    document_date=:document_date,
+                    seller=:seller,
+                    receiver=:receiver,
+                    address=:address,
+                    tax_code=:tax_code,
+                    creator=:creator,
+                    notes=:notes,
+                    status=:status,
+                    updated_at=:updated_at
+                WHERE id=:id
+                """,
+                values,
+            )
+            if cursor.rowcount != 1:
+                raise LookupError(f"Không tìm thấy hồ sơ {invoice.id}")
+            connection.execute(
+                "INSERT INTO edit_history(invoice_id, action, created_at) VALUES (?, 'updated', ?)",
+                (saved.id, saved.updated_at),
+            )
+        return saved
+
+    def delete(self, invoice_id: str) -> bool:
+        with self.database.connect() as connection:
+            cursor = connection.execute("DELETE FROM invoices WHERE id = ?", (invoice_id,))
+        return cursor.rowcount == 1
+
+    def list_images(self, invoice_id: str) -> list[InvoiceImage]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM invoice_images
+                WHERE invoice_id = ?
+                ORDER BY display_order, created_at
+                """,
+                (invoice_id,),
+            ).fetchall()
+        return [self._image_from_row(row) for row in rows]
+
+    def add_image(self, invoice_id: str, original_name: str, relative_path: str) -> InvoiceImage:
+        now = utc_now()
+        image = InvoiceImage(
+            id=str(uuid4()),
+            invoice_id=invoice_id,
+            original_name=original_name,
+            relative_path=relative_path,
+            display_order=self._next_image_order(invoice_id),
+            created_at=now,
+        )
+        with self.database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO invoice_images(
+                    id, invoice_id, original_name, relative_path, display_order, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    image.id,
+                    image.invoice_id,
+                    image.original_name,
+                    image.relative_path,
+                    image.display_order,
+                    image.created_at,
+                ),
+            )
+            connection.execute(
+                "UPDATE invoices SET updated_at = ? WHERE id = ?", (now, invoice_id)
+            )
+        return image
+
+    def delete_image(self, image_id: str) -> InvoiceImage | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+            if not row:
+                return None
+            image = self._image_from_row(row)
+            connection.execute("DELETE FROM invoice_images WHERE id = ?", (image_id,))
+            connection.execute(
+                "UPDATE invoices SET updated_at = ? WHERE id = ?", (utc_now(), image.invoice_id)
+            )
+        return image
+
+    def list_items(self, invoice_id: str) -> list[InvoiceItem]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM invoice_items
+                WHERE invoice_id = ?
+                ORDER BY line_number
+                """,
+                (invoice_id,),
+            ).fetchall()
+        return [self._item_from_row(row) for row in rows]
+
+    def replace_items(self, invoice_id: str, items: list[InvoiceItem]) -> list[InvoiceItem]:
+        """Lưu ảnh chụp hiện tại của bảng trong một transaction."""
+        saved_items: list[InvoiceItem] = []
+        with self.database.connect() as connection:
+            connection.execute("DELETE FROM invoice_items WHERE invoice_id = ?", (invoice_id,))
+            for line_number, item in enumerate(items, start=1):
+                if not item.has_content():
+                    continue
+                saved = InvoiceItem(
+                    id=item.id or str(uuid4()),
+                    invoice_id=invoice_id,
+                    line_number=line_number,
+                    description=item.description,
+                    product_code=item.product_code,
+                    unit=item.unit,
+                    requested_quantity=item.requested_quantity,
+                    actual_quantity=item.actual_quantity,
+                    unit_price=item.unit_price,
+                    amount=item.amount,
+                    notes=item.notes,
+                )
+                connection.execute(
+                    """
+                    INSERT INTO invoice_items(
+                        id, invoice_id, line_number, description, product_code, unit,
+                        requested_quantity, actual_quantity, unit_price, amount, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        saved.id,
+                        saved.invoice_id,
+                        saved.line_number,
+                        saved.description,
+                        saved.product_code,
+                        saved.unit,
+                        saved.requested_quantity,
+                        saved.actual_quantity,
+                        saved.unit_price,
+                        saved.amount,
+                        saved.notes,
+                    ),
+                )
+                saved_items.append(saved)
+            connection.execute(
+                "UPDATE invoices SET updated_at = ? WHERE id = ?", (utc_now(), invoice_id)
+            )
+        return saved_items
+
+    def _next_image_order(self, invoice_id: str) -> int:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(display_order), -1) + 1 FROM invoice_images WHERE invoice_id = ?",
+                (invoice_id,),
+            ).fetchone()
+        return int(row[0])
+
+    @staticmethod
+    def _invoice_from_row(row: object) -> Invoice:
+        return Invoice(**dict(row))  # type: ignore[arg-type]
+
+    @staticmethod
+    def _image_from_row(row: object) -> InvoiceImage:
+        return InvoiceImage(**dict(row))  # type: ignore[arg-type]
+
+    @staticmethod
+    def _item_from_row(row: object) -> InvoiceItem:
+        return InvoiceItem(**dict(row))  # type: ignore[arg-type]

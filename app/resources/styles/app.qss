@@ -1,0 +1,138 @@
+QMainWindow, QWidget {
+    background: #f4f6f8;
+    color: #17202a;
+    font-family: "Segoe UI";
+    font-size: 13px;
+}
+
+QMenuBar, QMenu, QToolBar, QStatusBar {
+    background: #ffffff;
+}
+
+QToolBar#mainToolbar {
+    border: none;
+    border-bottom: 1px solid #dde3e9;
+    padding: 7px 10px;
+    spacing: 5px;
+}
+
+QToolButton {
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 6px 9px;
+}
+
+QToolButton:hover {
+    background: #edf3f8;
+    border-color: #d9e2ea;
+}
+
+QFrame#sidebar, QFrame#panel, QFrame#imagePanel, QFrame#tablePanel {
+    background: #ffffff;
+    border: 1px solid #dfe5eb;
+}
+
+QLabel#panelTitle {
+    font-size: 18px;
+    font-weight: 600;
+    color: #132235;
+}
+
+QLabel#sectionTitle {
+    font-size: 14px;
+    font-weight: 600;
+    color: #203247;
+}
+
+QLabel#mutedText {
+    color: #68788a;
+    font-size: 12px;
+}
+
+QListWidget {
+    background: #f9fafb;
+    border: 1px solid #dfe5eb;
+    border-radius: 7px;
+    outline: none;
+    padding: 4px;
+}
+
+QListWidget::item {
+    border-radius: 6px;
+    padding: 8px;
+    margin: 1px;
+}
+
+QListWidget::item:selected {
+    background: #dceeff;
+    color: #0b3558;
+}
+
+QLineEdit, QComboBox, QDateEdit, QPlainTextEdit {
+    background: #ffffff;
+    border: 1px solid #cfd8e2;
+    border-radius: 6px;
+    padding: 7px 8px;
+    selection-background-color: #2878bd;
+}
+
+QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QPlainTextEdit:focus {
+    border: 1px solid #2678bd;
+}
+
+QPushButton {
+    background: #1769aa;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    padding: 8px 11px;
+    font-weight: 600;
+}
+
+QPushButton:hover {
+    background: #125b96;
+}
+
+QPushButton#subtleButton {
+    background: #e9eef3;
+    color: #314254;
+}
+
+QLabel#imageCanvas {
+    background: #26313b;
+    color: #b9c4cd;
+    border: none;
+}
+
+QScrollArea {
+    background: transparent;
+    border: 1px solid #dfe5eb;
+}
+
+QSplitter::handle {
+    background: #d9e0e6;
+    width: 5px;
+}
+
+QTableView {
+    background: #ffffff;
+    alternate-background-color: #fafbfd;
+    border: 1px solid #cfd8e2;
+    gridline-color: #b8c3ce;
+    selection-background-color: #d6eaff;
+    selection-color: #102f4a;
+}
+
+QTableView::item {
+    padding: 5px;
+}
+
+QHeaderView::section {
+    background: #edf2f6;
+    color: #162a3d;
+    border: none;
+    border-right: 1px solid #b8c3ce;
+    border-bottom: 1px solid #aab7c3;
+    padding: 6px 4px;
+    font-weight: 600;
+}
