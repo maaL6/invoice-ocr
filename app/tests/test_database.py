@@ -63,6 +63,23 @@ class InvoiceRepositoryTest(unittest.TestCase):
         self.assertEqual("8", loaded[0].actual_quantity)
         self.assertEqual("20000", loaded[0].amount)
 
+    def test_image_ocr_status_is_persisted(self) -> None:
+        invoice = self.repository.create()
+        image = self.repository.add_image(invoice.id, "hoa-don.png", "images/hoa-don.png")
+
+        self.assertEqual("pending", image.ocr_status)
+        updated = self.repository.update_image_ocr_status(
+            image.id,
+            "review",
+            confidence=0.86,
+            message="Cần kiểm tra mã số thuế",
+        )
+
+        self.assertIsNotNone(updated)
+        self.assertEqual("review", updated.ocr_status)
+        self.assertEqual(0.86, updated.ocr_confidence)
+        self.assertEqual("Cần kiểm tra mã số thuế", updated.ocr_message)
+
 
 if __name__ == "__main__":
     unittest.main()

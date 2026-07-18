@@ -7,8 +7,8 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QImage  # noqa: E402
-from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt  # noqa: E402
+from PySide6.QtGui import QImage, QKeySequence  # noqa: E402
+from PySide6.QtCore import QDate, QItemSelection, QItemSelectionModel, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -44,6 +44,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
 
     def test_adding_image_does_not_discard_unsaved_form_values(self) -> None:
         self.window._create_invoice()
+        self.window.invoice_info.document_number.setText("HD-CHUA-LUU")
         model = self.window.editor.model
         description = model.index(0, model.column_for_key("description"))
         actual_quantity = model.index(0, model.column_for_key("actual_quantity"))
@@ -59,6 +60,120 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("20000", model.data(amount))
         self.assertTrue(self.window.dirty)
         self.assertEqual(1, self.window.image_list.count())
+        self.assertEqual("HD-CHUA-LUU", self.window.invoice_info.document_number.text())
+
+    def test_general_information_is_saved_and_reopened(self) -> None:
+        self.window._create_invoice()
+        invoice_id = self.window.current_invoice.id
+        info = self.window.invoice_info
+        info.document_number.setText("HD-2026-018")
+        info.document_date.setDate(QDate(2026, 7, 18))
+        info.seller.setText("Công ty Minh Anh")
+        info.receiver.setText("Kho trung tâm")
+        info.tax_code.setText("0312345678")
+        info.creator.setText("Nguyễn An")
+        info.status.setCurrentIndex(info.status.findData("in_progress"))
+        info.notes.setText("Đã kiểm tra ảnh gốc")
+
+        self.assertTrue(self.window._save_current())
+        self.window._load_invoice(invoice_id)
+
+        self.assertEqual("HD-2026-018", self.window.current_invoice.document_number)
+        self.assertEqual("2026-07-18", self.window.current_invoice.document_date)
+        self.assertEqual("Công ty Minh Anh", self.window.invoice_info.seller.text())
+        self.assertEqual("Kho trung tâm", self.window.invoice_info.receiver.text())
+        self.assertEqual("in_progress", self.window.invoice_info.status.currentData())
+
+    def test_general_information_panel_can_be_collapsed(self) -> None:
+        self.window._create_invoice()
+
+        self.window.invoice_info.set_collapsed(True)
+        self.assertTrue(self.window.invoice_info.is_collapsed())
+        self.assertTrue(self.window.invoice_info.content.isHidden())
+
+        self.window.invoice_info.set_collapsed(False)
+        self.assertFalse(self.window.invoice_info.is_collapsed())
+        self.assertFalse(self.window.invoice_info.content.isHidden())
+
+    def test_sidebar_can_be_hidden_and_restored(self) -> None:
+        self.window.show()
+        self.app.processEvents()
+
+        self.window._set_sidebar_visible(False)
+        self.assertTrue(self.window.sidebar.isHidden())
+        self.assertFalse(self.window.toggle_sidebar_action.isChecked())
+
+        self.window._set_sidebar_visible(True)
+        self.assertFalse(self.window.sidebar.isHidden())
+        self.assertTrue(self.window.toggle_sidebar_action.isChecked())
+
+    def test_small_window_prioritizes_the_data_workspace(self) -> None:
+        self.window.resize(1200, 680)
+        self.window.show()
+        self.app.processEvents()
+        sizes = self.window.splitter.sizes()
+        content_width = sizes[1] + sizes[2]
+
+        self.assertGreater(content_width, 0)
+        self.assertGreaterEqual(sizes[2] / content_width, 0.55)
+        self.assertLessEqual(sizes[2] / content_width, 0.65)
+
+    def test_ctrl_o_is_assigned_to_add_image(self) -> None:
+        open_sequence = QKeySequence(QKeySequence.StandardKey.Open)
+
+        self.assertEqual(open_sequence, self.window.add_image_action.shortcut())
+        self.assertTrue(self.window.open_action.shortcut().isEmpty())
+
+    def test_row_operations_insert_remove_and_support_undo(self) -> None:
+        self.window._create_invoice()
+        model = self.window.editor.model
+        description_column = model.column_for_key("description")
+        model.setData(model.index(0, description_column), "Dòng A")
+        model.setData(model.index(1, description_column), "Dòng B")
+
+        self.assertTrue(model.insert_blank_rows(1))
+        self.assertEqual("", model.data(model.index(1, description_column)))
+        self.assertEqual("Dòng B", model.data(model.index(2, description_column)))
+
+        self.assertTrue(model.remove_rows_by_index([1]))
+        self.assertEqual("Dòng B", model.data(model.index(1, description_column)))
+        self.assertTrue(model.undo())
+        self.assertEqual("", model.data(model.index(1, description_column)))
+
+    def test_clicking_stt_selects_the_entire_row(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        table = self.window.editor.table
+        model = self.window.editor.model
+        stt_index = model.index(0, model.column_for_key("line_number"))
+
+        QTest.mouseClick(
+            table.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=table.visualRect(stt_index).center(),
+        )
+        self.app.processEvents()
+
+        selected_columns = {
+            index.column() for index in table.selectedIndexes() if index.row() == 0
+        }
+        self.assertEqual(set(range(model.columnCount())), selected_columns)
+
+    def test_image_tools_and_ocr_status_are_ready(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self.app.processEvents()
+        viewer = self.window.image_viewer
+
+        self.assertIn("Chưa nhận dạng", self.window.image_list.currentItem().text())
+        self.assertTrue(viewer.view.has_image())
+        self.assertTrue(viewer.ocr_button.isEnabled())
+        viewer.view.actual_size()
+        viewer.view.zoom_by(1.2)
+        self.assertEqual(120, viewer.view.zoom_percent())
+        viewer.view.rotate_image(90)
+        self.assertEqual(90, viewer.view._rotation)
 
     def test_tab_moves_to_next_editable_cell(self) -> None:
         self.window._create_invoice()

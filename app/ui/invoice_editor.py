@@ -2,16 +2,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import QDate, Signal
+from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
-    QFormLayout,
     QFrame,
+    QGridLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPlainTextEdit,
-    QScrollArea,
+    QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -20,6 +21,8 @@ from app.domain.invoice import Invoice
 
 
 class InvoiceEditor(QFrame):
+    """Khối thông tin chung gọn, dùng cho một mẫu hóa đơn cố định."""
+
     changed = Signal()
 
     STATUS_VALUES = {
@@ -30,18 +33,28 @@ class InvoiceEditor(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("panel")
+        self.setObjectName("invoiceInfoPanel")
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         self._loading = False
         self._invoice: Invoice | None = None
+        self._collapsed = False
 
-        title = QLabel("Thông tin chứng từ")
-        title.setObjectName("panelTitle")
-        hint = QLabel("Nhập thông tin cơ bản và nhấn Ctrl+S để lưu")
+        self.toggle_button = QToolButton()
+        self.toggle_button.setObjectName("sectionToggle")
+        self.toggle_button.setText("Thông tin chung")
+        self.toggle_button.setArrowType(Qt.ArrowType.DownArrow)
+        self.toggle_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toggle_button.clicked.connect(self.toggle_collapsed)
+
+        hint = QLabel("Một mẫu hóa đơn cố định • Ctrl+S để lưu")
         hint.setObjectName("mutedText")
 
-        self.document_type = QComboBox()
-        self.document_type.setEditable(True)
-        self.document_type.addItems(["Hóa đơn", "Phiếu giao hàng", "Phiếu nhập kho", "Khác"])
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.addWidget(self.toggle_button)
+        header.addStretch(1)
+        header.addWidget(hint)
+
         self.document_number = QLineEdit()
         self.document_number.setPlaceholderText("Ví dụ: HD-00125")
         self.document_date = QDateEdit()
@@ -56,40 +69,35 @@ class InvoiceEditor(QFrame):
         self.status = QComboBox()
         for value, label in self.STATUS_VALUES.items():
             self.status.addItem(label, value)
-        self.notes = QPlainTextEdit()
-        self.notes.setPlaceholderText("Ghi chú thêm về hồ sơ...")
-        self.notes.setMinimumHeight(90)
+        self.notes = QLineEdit()
+        self.notes.setPlaceholderText("Ghi chú thêm về hóa đơn...")
 
-        form_widget = QWidget()
-        form = QFormLayout(form_widget)
-        form.setContentsMargins(0, 4, 8, 8)
-        form.setSpacing(12)
-        form.setLabelAlignment(form.labelAlignment())
-        form.addRow("Loại chứng từ", self.document_type)
-        form.addRow("Số chứng từ", self.document_number)
-        form.addRow("Ngày chứng từ", self.document_date)
-        form.addRow("Đơn vị bán/giao", self.seller)
-        form.addRow("Đơn vị nhận", self.receiver)
-        form.addRow("Địa chỉ", self.address)
-        form.addRow("Mã số thuế", self.tax_code)
-        form.addRow("Người lập", self.creator)
-        form.addRow("Trạng thái", self.status)
-        form.addRow("Ghi chú", self.notes)
+        self.content = QWidget()
+        self.content.setObjectName("invoiceInfoContent")
+        form = QGridLayout(self.content)
+        form.setContentsMargins(0, 8, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(4)
+        for column in range(5):
+            form.setColumnStretch(column, 1)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidget(form_widget)
+        self._add_field(form, 0, 0, "Số hóa đơn", self.document_number, 2)
+        self._add_field(form, 0, 2, "Ngày hóa đơn", self.document_date)
+        self._add_field(form, 0, 3, "Mã số thuế", self.tax_code)
+        self._add_field(form, 0, 4, "Trạng thái", self.status)
+        self._add_field(form, 1, 0, "Đơn vị bán", self.seller, 2)
+        self._add_field(form, 1, 2, "Đơn vị nhận", self.receiver, 2)
+        self._add_field(form, 1, 4, "Người lập", self.creator)
+        self._add_field(form, 2, 0, "Địa chỉ", self.address, 3)
+        self._add_field(form, 2, 3, "Ghi chú", self.notes, 2)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 10, 12)
-        layout.addWidget(title)
-        layout.addWidget(hint)
-        layout.addSpacing(8)
-        layout.addWidget(scroll, 1)
+        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setSpacing(0)
+        layout.addLayout(header)
+        layout.addWidget(self.content)
 
         for widget in (
-            self.document_type,
             self.document_number,
             self.document_date,
             self.seller,
@@ -111,12 +119,54 @@ class InvoiceEditor(QFrame):
 
         self.setEnabled(False)
 
+    @staticmethod
+    def _field_label(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("fieldLabel")
+        return label
+
+    def _add_field(
+        self,
+        layout: QGridLayout,
+        row: int,
+        column: int,
+        label: str,
+        widget: QWidget,
+        column_span: int = 1,
+    ) -> None:
+        grid_row = row * 2
+        layout.addWidget(self._field_label(label), grid_row, column, 1, column_span)
+        layout.addWidget(widget, grid_row + 1, column, 1, column_span)
+
+    def toggle_collapsed(self) -> None:
+        self.set_collapsed(not self._collapsed)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = collapsed
+        self.content.setVisible(not collapsed)
+        self.toggle_button.setArrowType(
+            Qt.ArrowType.RightArrow if collapsed else Qt.ArrowType.DownArrow
+        )
+        self.updateGeometry()
+
+    def is_collapsed(self) -> bool:
+        return self._collapsed
+
     def set_invoice(self, invoice: Invoice | None) -> None:
         self._loading = True
         self._invoice = invoice
         self.setEnabled(invoice is not None)
-        if invoice is not None:
-            self.document_type.setCurrentText(invoice.document_type)
+        if invoice is None:
+            self.document_number.clear()
+            self.document_date.setDate(QDate.currentDate())
+            self.seller.clear()
+            self.receiver.clear()
+            self.address.clear()
+            self.tax_code.clear()
+            self.creator.clear()
+            self.status.setCurrentIndex(0)
+            self.notes.clear()
+        else:
             self.document_number.setText(invoice.document_number)
             date = QDate.fromString(invoice.document_date, "yyyy-MM-dd")
             self.document_date.setDate(date if date.isValid() else QDate.currentDate())
@@ -127,7 +177,7 @@ class InvoiceEditor(QFrame):
             self.creator.setText(invoice.creator)
             status_index = self.status.findData(invoice.status)
             self.status.setCurrentIndex(max(0, status_index))
-            self.notes.setPlainText(invoice.notes)
+            self.notes.setText(invoice.notes)
         self._loading = False
 
     def invoice_value(self) -> Invoice:
@@ -135,7 +185,6 @@ class InvoiceEditor(QFrame):
             raise RuntimeError("Chưa có hồ sơ đang mở")
         return replace(
             self._invoice,
-            document_type=self.document_type.currentText().strip(),
             document_number=self.document_number.text().strip(),
             document_date=self.document_date.date().toString("yyyy-MM-dd"),
             seller=self.seller.text().strip(),
@@ -144,7 +193,7 @@ class InvoiceEditor(QFrame):
             tax_code=self.tax_code.text().strip(),
             creator=self.creator.text().strip(),
             status=str(self.status.currentData()),
-            notes=self.notes.toPlainText().strip(),
+            notes=self.notes.text().strip(),
         )
 
     def focus_primary_field(self) -> None:

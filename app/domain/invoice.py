@@ -42,6 +42,9 @@ class InvoiceImage:
     relative_path: str
     display_order: int
     created_at: str
+    ocr_status: str = "pending"
+    ocr_confidence: float | None = None
+    ocr_message: str = ""
 
 
 @dataclass(slots=True)

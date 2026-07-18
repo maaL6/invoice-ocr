@@ -39,6 +39,7 @@ class ImageServiceTest(unittest.TestCase):
         self.assertTrue(source.exists())
         self.assertTrue(self.service.absolute_path(imported[0]).exists())
         self.assertEqual("hoa-don.png", imported[0].original_name)
+        self.assertEqual("pending", imported[0].ocr_status)
 
     def test_rejects_unsupported_file(self) -> None:
         invoice = self.repository.create()

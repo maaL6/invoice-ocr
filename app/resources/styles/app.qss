@@ -32,6 +32,43 @@ QFrame#sidebar, QFrame#panel, QFrame#imagePanel, QFrame#tablePanel {
     border: 1px solid #dfe5eb;
 }
 
+QWidget#dataWorkspace {
+    background: transparent;
+}
+
+QFrame#invoiceInfoPanel {
+    background: #ffffff;
+    border: 1px solid #dfe5eb;
+}
+
+QToolButton#sectionToggle {
+    border: none;
+    padding: 3px 4px;
+    font-size: 15px;
+    font-weight: 600;
+    color: #132235;
+}
+
+QToolButton#sectionToggle:hover {
+    background: #edf3f8;
+}
+
+QToolButton#sidebarHideButton {
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 4px;
+}
+
+QToolButton#sidebarHideButton:hover {
+    background: #edf3f8;
+    border-color: #d9e2ea;
+}
+
+QLabel#fieldLabel {
+    color: #405166;
+    font-size: 12px;
+}
+
 QLabel#panelTitle {
     font-size: 18px;
     font-weight: 600;
@@ -70,6 +107,7 @@ QListWidget::item:selected {
 
 QLineEdit, QComboBox, QDateEdit, QPlainTextEdit {
     background: #ffffff;
+    color: #17202a;
     border: 1px solid #cfd8e2;
     border-radius: 6px;
     padding: 7px 8px;
@@ -78,6 +116,14 @@ QLineEdit, QComboBox, QDateEdit, QPlainTextEdit {
 
 QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QPlainTextEdit:focus {
     border: 1px solid #2678bd;
+}
+
+QLineEdit:disabled,
+QComboBox:disabled,
+QDateEdit:disabled,
+QPlainTextEdit:disabled {
+    background: #f3f5f7;
+    color: #8a96a3;
 }
 
 QLineEdit#tableCellEditor {
@@ -106,10 +152,51 @@ QPushButton#subtleButton {
     color: #314254;
 }
 
-QLabel#imageCanvas {
+QGraphicsView#imageCanvas {
     background: #26313b;
     color: #b9c4cd;
     border: none;
+}
+
+QToolButton {
+    min-width: 24px;
+}
+
+QLabel#zoomLabel {
+    color: #526579;
+    font-size: 12px;
+}
+
+QLabel#ocrStatus {
+    background: #edf2f6;
+    color: #405166;
+    border-radius: 9px;
+    padding: 3px 8px;
+    font-size: 11px;
+}
+
+QLabel#ocrStatus[state="processing"] {
+    background: #fff1cc;
+    color: #6b4f00;
+}
+
+QLabel#ocrStatus[state="review"] {
+    background: #ffe5bf;
+    color: #7a3f00;
+}
+
+QLabel#ocrStatus[state="confirmed"] {
+    background: #dff3e6;
+    color: #17643a;
+}
+
+QLabel#ocrStatus[state="error"] {
+    background: #fde2e2;
+    color: #8b2525;
+}
+
+QPushButton#ocrButton {
+    padding: 6px 10px;
 }
 
 QScrollArea {

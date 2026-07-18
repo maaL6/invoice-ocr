@@ -183,6 +183,17 @@ Chức năng của bảng:
 - Cảnh báo dữ liệu thiếu hoặc không hợp lệ.
 - Điều hướng bằng Tab, Enter và các phím mũi tên.
 
+### 5.7. Điểm nối giao diện OCR
+
+Ứng dụng chưa triển khai bộ máy OCR trong phạm vi hiện tại, nhưng giao diện chuẩn bị sẵn
+điểm nối để nhóm nghiên cứu tích hợp sau:
+
+- Nút yêu cầu nhận dạng cho ảnh đang chọn.
+- Trạng thái theo từng ảnh: chưa nhận dạng, đang nhận dạng, cần kiểm tra, đã xác nhận và lỗi.
+- Hiển thị độ tin cậy và thông báo lỗi khi mô-đun OCR cung cấp dữ liệu.
+- API nhận các dòng đã chuẩn hóa để đổ vào bảng mặt hàng.
+- Luồng dự kiến: nhận dạng → người dùng kiểm tra → xác nhận kết quả.
+
 ## 6. Nhập liệu nhanh
 
 Đây là nhóm chức năng ưu tiên cao nhất vì phiên bản hiện tại không sử dụng OCR.

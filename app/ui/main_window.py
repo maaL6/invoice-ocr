@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -15,9 +15,11 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStyle,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -25,7 +27,8 @@ from PySide6.QtWidgets import (
 from app.database.repositories import InvoiceRepository
 from app.domain.invoice import Invoice, InvoiceImage
 from app.services.image_service import ImageService, SUPPORTED_IMAGE_EXTENSIONS
-from app.ui.image_viewer import ImageViewer
+from app.ui.image_viewer import ImageViewer, OCR_STATUS_LABELS
+from app.ui.invoice_editor import InvoiceEditor
 from app.ui.invoice_table import InvoiceTableEditor
 
 
@@ -51,12 +54,16 @@ class MainWindow(QMainWindow):
         self.invoice_list = QListWidget()
         self.invoice_list.setObjectName("invoiceList")
         self.invoice_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.invoice_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.invoice_list.setWordWrap(True)
         self.invoice_list.currentItemChanged.connect(self._invoice_selected)
 
         self.image_list = QListWidget()
         self.image_list.setObjectName("imageList")
         self.image_list.setIconSize(QSize(76, 62))
         self.image_list.setSpacing(4)
+        self.image_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.image_list.setWordWrap(True)
         self.image_list.currentItemChanged.connect(self._image_selected)
 
         self.add_image_button = QPushButton("+ Thêm ảnh")
@@ -65,21 +72,37 @@ class MainWindow(QMainWindow):
         self.remove_image_button.setObjectName("subtleButton")
         self.remove_image_button.clicked.connect(self._delete_selected_image)
 
-        sidebar = self._build_sidebar()
+        self._sidebar_width = 260
+        self.sidebar = self._build_sidebar()
         self.image_viewer = ImageViewer()
+        self.image_viewer.ocr_requested.connect(self._request_ocr)
+        self.invoice_info = InvoiceEditor()
+        self.invoice_info.changed.connect(self._mark_dirty)
         self.editor = InvoiceTableEditor()
         self.editor.changed.connect(self._mark_dirty)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        splitter.addWidget(sidebar)
-        splitter.addWidget(self.image_viewer)
-        splitter.addWidget(self.editor)
-        splitter.setSizes([260, 650, 690])
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 3)
-        splitter.setStretchFactor(2, 2)
-        self.setCentralWidget(splitter)
+        data_workspace = QWidget()
+        data_workspace.setObjectName("dataWorkspace")
+        data_workspace.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding
+        )
+        data_layout = QVBoxLayout(data_workspace)
+        data_layout.setContentsMargins(0, 0, 0, 0)
+        data_layout.setSpacing(6)
+        data_layout.addWidget(self.invoice_info)
+        data_layout.addWidget(self.editor, 1)
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.sidebar)
+        self.splitter.addWidget(self.image_viewer)
+        self.splitter.addWidget(data_workspace)
+        self.splitter.setSizes([260, 500, 840])
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 2)
+        self.splitter.setStretchFactor(2, 3)
+        self.setCentralWidget(self.splitter)
+        QTimer.singleShot(0, self._apply_splitter_proportions)
 
         self._build_actions()
         self._build_toolbar()
@@ -95,6 +118,18 @@ class MainWindow(QMainWindow):
 
         invoice_title = QLabel("Hồ sơ")
         invoice_title.setObjectName("panelTitle")
+        self.sidebar_hide_button = QToolButton()
+        self.sidebar_hide_button.setObjectName("sidebarHideButton")
+        self.sidebar_hide_button.setArrowType(Qt.ArrowType.LeftArrow)
+        self.sidebar_hide_button.setToolTip("Ẩn thanh bên (Ctrl+B)")
+        self.sidebar_hide_button.clicked.connect(lambda: self._set_sidebar_visible(False))
+
+        sidebar_header = QHBoxLayout()
+        sidebar_header.setContentsMargins(0, 0, 0, 0)
+        sidebar_header.addWidget(invoice_title)
+        sidebar_header.addStretch(1)
+        sidebar_header.addWidget(self.sidebar_hide_button)
+
         invoice_hint = QLabel("Chọn một hồ sơ để mở")
         invoice_hint.setObjectName("mutedText")
         image_title = QLabel("Ảnh đính kèm")
@@ -109,7 +144,7 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(14, 16, 14, 14)
-        layout.addWidget(invoice_title)
+        layout.addLayout(sidebar_header)
         layout.addWidget(invoice_hint)
         layout.addSpacing(6)
         layout.addWidget(self.invoice_list, 3)
@@ -132,12 +167,18 @@ class MainWindow(QMainWindow):
         self.open_action = QAction(
             style.standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon), "Mở hồ sơ", self
         )
-        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
         self.open_action.triggered.connect(self._focus_invoice_list)
+
+        self.toggle_sidebar_action = QAction("Ẩn thanh bên", self)
+        self.toggle_sidebar_action.setCheckable(True)
+        self.toggle_sidebar_action.setChecked(True)
+        self.toggle_sidebar_action.setShortcut(QKeySequence("Ctrl+B"))
+        self.toggle_sidebar_action.toggled.connect(self._set_sidebar_visible)
 
         self.add_image_action = QAction(
             style.standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton), "Thêm ảnh", self
         )
+        self.add_image_action.setShortcut(QKeySequence.StandardKey.Open)
         self.add_image_action.triggered.connect(self._choose_images)
 
         self.save_action = QAction(
@@ -164,6 +205,7 @@ class MainWindow(QMainWindow):
         toolbar.setIconSize(QSize(20, 20))
         toolbar.addAction(self.new_action)
         toolbar.addAction(self.open_action)
+        toolbar.addAction(self.toggle_sidebar_action)
         toolbar.addSeparator()
         toolbar.addAction(self.add_image_action)
         toolbar.addSeparator()
@@ -181,6 +223,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.delete_action)
         file_menu.addSeparator()
         file_menu.addAction(self.exit_action)
+
+        view_menu = self.menuBar().addMenu("&Hiển thị")
+        view_menu.addAction(self.toggle_sidebar_action)
 
     def _refresh_invoice_list(self, select_id: str | None = None) -> None:
         self._changing_selection = True
@@ -211,7 +256,7 @@ class MainWindow(QMainWindow):
         self.image_viewer.clear()
         if self.current_invoice is None:
             return
-        for image in self.repository.list_images(self.current_invoice.id):
+        for order, image in enumerate(self.repository.list_images(self.current_invoice.id), start=1):
             path = self.image_service.absolute_path(image)
             pixmap = QPixmap(str(path))
             icon = QIcon(
@@ -221,9 +266,15 @@ class MainWindow(QMainWindow):
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
-            item = QListWidgetItem(icon, image.original_name)
+            status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
+            item = QListWidgetItem(icon, f"{image.original_name}\n{order:02d} • {status}")
             item.setData(Qt.ItemDataRole.UserRole, image)
-            item.setToolTip(str(path))
+            details = [str(path), f"Trạng thái OCR: {status}"]
+            if image.ocr_confidence is not None:
+                details.append(f"Độ tin cậy: {image.ocr_confidence:.0%}")
+            if image.ocr_message:
+                details.append(image.ocr_message)
+            item.setToolTip("\n".join(details))
             self.image_list.addItem(item)
         if select_first and self.image_list.count():
             self.image_list.setCurrentRow(0)
@@ -233,12 +284,13 @@ class MainWindow(QMainWindow):
             return
         invoice = self.repository.create()
         self.current_invoice = invoice
+        self.invoice_info.set_invoice(invoice)
         self.editor.set_invoice_items(invoice.id, [])
         self.dirty = False
         self._refresh_invoice_list(invoice.id)
         self._refresh_images()
         self._update_window_title()
-        self.editor.focus_first_cell()
+        self.invoice_info.focus_primary_field()
         self.statusBar().showMessage("Đã tạo hồ sơ mới", 3000)
 
     def _invoice_selected(
@@ -263,6 +315,7 @@ class MainWindow(QMainWindow):
             self._refresh_invoice_list()
             return
         self.current_invoice = invoice
+        self.invoice_info.set_invoice(invoice)
         self.editor.set_invoice_items(invoice.id, self.repository.list_items(invoice.id))
         self.dirty = False
         self._update_window_title()
@@ -274,13 +327,14 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Chưa có hồ sơ để lưu", 3000)
             return False
         try:
-            self.current_invoice = self.repository.save(self.current_invoice)
+            self.current_invoice = self.repository.save(self.invoice_info.invoice_value())
             saved_items = self.repository.replace_items(
                 self.current_invoice.id, self.editor.invoice_items()
             )
         except Exception as error:
             QMessageBox.critical(self, "Không thể lưu", str(error))
             return False
+        self.invoice_info.set_invoice(self.current_invoice)
         self.editor.set_invoice_items(self.current_invoice.id, saved_items)
         self.dirty = False
         self._refresh_invoice_list(self.current_invoice.id)
@@ -349,7 +403,22 @@ class MainWindow(QMainWindow):
         image = current.data(Qt.ItemDataRole.UserRole)
         if not isinstance(image, InvoiceImage):
             return
-        self.image_viewer.set_image(self.image_service.absolute_path(image), image.original_name)
+        self.image_viewer.set_image(
+            self.image_service.absolute_path(image),
+            image.original_name,
+            ocr_status=image.ocr_status,
+            ocr_confidence=image.ocr_confidence,
+        )
+
+    def _request_ocr(self) -> None:
+        item = self.image_list.currentItem()
+        image = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(image, InvoiceImage):
+            return
+        self.statusBar().showMessage(
+            "Giao diện OCR đã sẵn sàng; mô-đun nhận dạng chưa được kết nối.",
+            5000,
+        )
 
     def _delete_selected_image(self) -> None:
         item = self.image_list.currentItem()
@@ -375,9 +444,38 @@ class MainWindow(QMainWindow):
             self._refresh_invoice_list(self.current_invoice.id)
 
     def _focus_invoice_list(self) -> None:
+        if not self.sidebar.isVisible():
+            self._set_sidebar_visible(True)
         self.invoice_list.setFocus()
         if not self.invoice_list.currentItem() and self.invoice_list.count():
             self.invoice_list.setCurrentRow(0)
+
+    def _set_sidebar_visible(self, visible: bool) -> None:
+        if not visible and self.sidebar.isVisible():
+            self._sidebar_width = max(250, self.sidebar.width())
+        self.sidebar.setVisible(visible)
+
+        self.toggle_sidebar_action.blockSignals(True)
+        self.toggle_sidebar_action.setChecked(visible)
+        self.toggle_sidebar_action.setText("Ẩn thanh bên" if visible else "Hiện thanh bên")
+        self.toggle_sidebar_action.blockSignals(False)
+
+        self._apply_splitter_proportions()
+
+    def _apply_splitter_proportions(self) -> None:
+        total_width = max(1, self.splitter.width() - 2 * self.splitter.handleWidth())
+        table_ratio = 0.62 if self.width() <= 1366 else 0.60
+
+        if self.sidebar.isVisible():
+            sidebar_width = min(390, max(250, self._sidebar_width))
+            available = max(1, total_width - sidebar_width)
+            table_width = round(available * table_ratio)
+            self.splitter.setSizes(
+                [sidebar_width, available - table_width, table_width]
+            )
+        else:
+            table_width = round(total_width * table_ratio)
+            self.splitter.setSizes([0, total_width - table_width, table_width])
 
     def _mark_dirty(self) -> None:
         if self.current_invoice is None:
@@ -408,6 +506,7 @@ class MainWindow(QMainWindow):
     def _clear_workspace(self) -> None:
         self.current_invoice = None
         self.dirty = False
+        self.invoice_info.set_invoice(None)
         self.editor.set_invoice_items(None, [])
         self.image_list.clear()
         self.image_viewer.clear()
@@ -416,7 +515,11 @@ class MainWindow(QMainWindow):
     def _update_window_title(self) -> None:
         title = "Quản lý hóa đơn"
         if self.current_invoice:
-            label = self.current_invoice.document_number or "Hồ sơ mới"
+            label = (
+                self.invoice_info.document_number.text().strip()
+                or self.current_invoice.document_number
+                or "Hồ sơ mới"
+            )
             title = f"{label} — {title}"
         if self.dirty:
             title = f"* {title}"

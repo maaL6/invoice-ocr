@@ -68,6 +68,17 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_invoice_items_invoice
         ON invoice_items(invoice_id, line_number);
     """,
+    """
+    ALTER TABLE invoice_images
+        ADD COLUMN ocr_status TEXT NOT NULL DEFAULT 'pending';
+    ALTER TABLE invoice_images
+        ADD COLUMN ocr_confidence REAL;
+    ALTER TABLE invoice_images
+        ADD COLUMN ocr_message TEXT NOT NULL DEFAULT '';
+
+    CREATE INDEX idx_invoice_images_ocr_status
+        ON invoice_images(ocr_status, display_order);
+    """,
 )
 
 

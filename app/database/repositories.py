@@ -139,6 +139,30 @@ class InvoiceRepository:
             )
         return image
 
+    def update_image_ocr_status(
+        self,
+        image_id: str,
+        status: str,
+        *,
+        confidence: float | None = None,
+        message: str = "",
+    ) -> InvoiceImage | None:
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images
+                SET ocr_status = ?, ocr_confidence = ?, ocr_message = ?
+                WHERE id = ?
+                """,
+                (status, confidence, message, image_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        return self._image_from_row(row) if row else None
+
     def list_items(self, invoice_id: str) -> list[InvoiceItem]:
         with self.database.connect() as connection:
             rows = connection.execute(

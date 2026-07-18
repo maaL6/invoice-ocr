@@ -5,7 +5,15 @@ from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import (
+    QColor,
+    QContextMenuEvent,
+    QKeyEvent,
+    QKeySequence,
+    QMouseEvent,
+    QPainter,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractItemDelegate,
@@ -14,6 +22,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QStyle,
     QStyleFactory,
     QStyleOptionViewItem,
@@ -124,7 +133,7 @@ class InvoiceTableModel(QAbstractTableModel):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
         if INVOICE_COLUMNS[index.column()].key == "line_number":
-            return Qt.ItemFlag.ItemIsEnabled
+            return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         return (
             Qt.ItemFlag.ItemIsEnabled
             | Qt.ItemFlag.ItemIsSelectable
@@ -185,6 +194,34 @@ class InvoiceTableModel(QAbstractTableModel):
         while len(self._items) < row_count:
             self._items.append(self._blank_item(len(self._items) + 1))
         self.endInsertRows()
+
+    def insert_blank_rows(self, position: int, count: int = 1) -> bool:
+        if count <= 0:
+            return False
+        position = min(max(0, position), len(self._items))
+        self._record_before_change()
+        self.beginInsertRows(QModelIndex(), position, position + count - 1)
+        for offset in range(count):
+            self._items.insert(position + offset, self._blank_item(position + offset + 1))
+        self._renumber_items()
+        self.endInsertRows()
+        self.content_changed.emit()
+        return True
+
+    def remove_rows_by_index(self, rows: list[int]) -> bool:
+        valid_rows = sorted({row for row in rows if 0 <= row < len(self._items)})
+        if not valid_rows:
+            return False
+        self._record_before_change()
+        self.beginResetModel()
+        for row in reversed(valid_rows):
+            del self._items[row]
+        while len(self._items) < self.MINIMUM_ROWS:
+            self._items.append(self._blank_item(len(self._items) + 1))
+        self._renumber_items()
+        self.endResetModel()
+        self.content_changed.emit()
+        return True
 
     def load_items(self, invoice_id: str, items: list[InvoiceItem]) -> None:
         self.beginResetModel()
@@ -272,6 +309,10 @@ class InvoiceTableModel(QAbstractTableModel):
         self._undo_stack.append(self._snapshot())
         self._trim_history()
         self._redo_stack.clear()
+
+    def _renumber_items(self) -> None:
+        for line_number, item in enumerate(self._items, start=1):
+            item.line_number = line_number
 
     def _snapshot(self) -> list[InvoiceItem]:
         return [replace(item) for item in self._items]
@@ -496,6 +537,86 @@ class InvoiceTableView(QTableView):
         self.horizontalHeader().setStretchLastSection(True)
         self.setWordWrap(True)
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        index = self.indexAt(event.position().toPoint())
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and index.isValid()
+            and index.column() == 0
+        ):
+            self.setCurrentIndex(index)
+            self.selectRow(index.row())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        model = self.model()
+        index = self.indexAt(event.pos())
+        if model is None or not index.isValid():
+            return
+        selected_rows = sorted({selected.row() for selected in self.selectedIndexes()})
+        if index.row() not in selected_rows:
+            self.setCurrentIndex(index)
+            self.selectRow(index.row())
+            selected_rows = [index.row()]
+
+        menu = QMenu(self)
+        insert_above = menu.addAction("Chèn hàng phía trên")
+        insert_below = menu.addAction("Chèn hàng phía dưới")
+        delete_rows = menu.addAction(
+            "Xóa hàng" if len(selected_rows) == 1 else f"Xóa {len(selected_rows)} hàng"
+        )
+        menu.addSeparator()
+
+        column_title = str(
+            model.headerData(index.column(), Qt.Orientation.Horizontal) or ""
+        ).replace("\n", " ")
+        hide_column = menu.addAction(f"Ẩn cột “{column_title}”")
+        hide_column.setEnabled(index.column() != 0)
+        show_columns = menu.addMenu("Chèn/hiện cột")
+        hidden_columns = [
+            column for column in range(model.columnCount()) if self.isColumnHidden(column)
+        ]
+        if hidden_columns:
+            for column in hidden_columns:
+                title = str(
+                    model.headerData(column, Qt.Orientation.Horizontal) or ""
+                ).replace("\n", " ")
+                action = show_columns.addAction(title)
+                action.setData(column)
+        else:
+            empty_action = show_columns.addAction("Không có cột đang ẩn")
+            empty_action.setEnabled(False)
+
+        chosen = menu.exec(event.globalPos())
+        if chosen is None:
+            return
+        if chosen == insert_above:
+            self._insert_row_at(min(selected_rows))
+        elif chosen == insert_below:
+            self._insert_row_at(max(selected_rows) + 1)
+        elif chosen == delete_rows:
+            if hasattr(model, "remove_rows_by_index"):
+                model.remove_rows_by_index(selected_rows)  # type: ignore[attr-defined]
+        elif chosen == hide_column:
+            self.setColumnHidden(index.column(), True)
+        elif chosen.parent() is show_columns:
+            column = chosen.data()
+            if isinstance(column, int):
+                self.setColumnHidden(column, False)
+
+    def _insert_row_at(self, row: int) -> None:
+        model = self.model()
+        if model is None or not hasattr(model, "insert_blank_rows"):
+            return
+        if not model.insert_blank_rows(row, 1):  # type: ignore[attr-defined]
+            return
+        description_column = 1
+        target = model.index(row, description_column)
+        self.setCurrentIndex(target)
+        self.scrollTo(target, QAbstractItemView.ScrollHint.EnsureVisible)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.matches(QKeySequence.StandardKey.Undo):
             model = self.model()
@@ -710,7 +831,9 @@ class InvoiceTableEditor(QFrame):
         self.setObjectName("tablePanel")
         title = QLabel("Bảng phiếu xuất kho")
         title.setObjectName("panelTitle")
-        hint = QLabel("←/→ đổi cột • ↑/↓ đổi dòng • Tab ô kế tiếp • Esc hủy • Ctrl+C/V • Ctrl+Z")
+        hint = QLabel(
+            "Chuột phải: chèn/xóa hàng, ẩn/hiện cột • Bấm STT: chọn cả hàng • Ctrl+C/V • Ctrl+Z"
+        )
         hint.setObjectName("mutedText")
 
         self.model = InvoiceTableModel(self)
