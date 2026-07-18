@@ -80,6 +80,14 @@ QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QPlainTextEdit:focus {
     border: 1px solid #2678bd;
 }
 
+QLineEdit#tableCellEditor {
+    background: #eef7ff;
+    border: 2px solid #1976b9;
+    border-radius: 0px;
+    padding: 0px 5px;
+    margin: 0px;
+}
+
 QPushButton {
     background: #1769aa;
     color: #ffffff;
@@ -116,11 +124,16 @@ QSplitter::handle {
 
 QTableView {
     background: #ffffff;
-    alternate-background-color: #fafbfd;
     border: 1px solid #cfd8e2;
+    outline: 0px;
     gridline-color: #b8c3ce;
     selection-background-color: #d6eaff;
     selection-color: #102f4a;
+}
+
+QTableView::item:focus {
+    border: none;
+    outline: none;
 }
 
 QTableView::item {

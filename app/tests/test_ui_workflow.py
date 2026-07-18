@@ -8,7 +8,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QImage  # noqa: E402
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -71,7 +71,10 @@ class MainWindowWorkflowTest(unittest.TestCase):
         table.edit(first)
         self.app.processEvents()
 
-        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Tab)
+        editor = self.app.focusWidget()
+        self.assertEqual(table.visualRect(first), editor.geometry())
+
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
         self.app.processEvents()
 
         self.assertEqual(model.column_for_key("product_code"), table.currentIndex().column())
@@ -85,6 +88,309 @@ class MainWindowWorkflowTest(unittest.TestCase):
 
         self.assertEqual(1, table.currentIndex().row())
         self.assertEqual(model.column_for_key("description"), table.currentIndex().column())
+
+    def test_shift_tab_while_editing_moves_to_previous_cell(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        code = model.index(0, model.column_for_key("product_code"))
+        table.setCurrentIndex(code)
+        table.edit(code)
+        self.app.processEvents()
+
+        QTest.keyClick(
+            self.app.focusWidget(),
+            Qt.Key.Key_Tab,
+            Qt.KeyboardModifier.ShiftModifier,
+        )
+        self.app.processEvents()
+
+        self.assertEqual(0, table.currentIndex().row())
+        self.assertEqual(model.column_for_key("description"), table.currentIndex().column())
+        self.assertIs(table, self.app.focusWidget())
+
+    def test_vietnamese_money_format_and_clearing_inputs_update_amount(self) -> None:
+        self.window._create_invoice()
+        model = self.window.editor.model
+        actual = model.column_for_key("actual_quantity")
+        price = model.column_for_key("unit_price")
+        amount = model.column_for_key("amount")
+        model.setData(model.index(0, actual), "8")
+        model.setData(model.index(0, price), "2.500")
+
+        self.assertEqual("20000", model.data(model.index(0, amount)))
+
+        model.setData(model.index(0, price), "")
+        self.assertEqual("", model.data(model.index(0, amount)))
+
+    def test_pasting_blank_amount_recalculates_after_the_whole_row(self) -> None:
+        self.window._create_invoice()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        description = model.column_for_key("description")
+        amount = model.column_for_key("amount")
+        table.setCurrentIndex(model.index(0, description))
+        QApplication.clipboard().setText("Sản phẩm\tSP-01\tcái\t8\t8\t2.500\t")
+
+        table.paste_from_clipboard()
+
+        self.assertEqual("20000", model.data(model.index(0, amount)))
+
+    def test_enter_on_last_row_commits_and_moves_to_a_new_row(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        description = model.column_for_key("description")
+        previous_count = model.rowCount()
+        last = model.index(previous_count - 1, description)
+        table.setCurrentIndex(last)
+        table.edit(last)
+        self.app.processEvents()
+        QTest.keyClicks(self.app.focusWidget(), "Dong cuoi")
+
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Return)
+        self.app.processEvents()
+
+        self.assertEqual("Dong cuoi", model.data(last))
+        self.assertEqual(previous_count + 1, model.rowCount())
+        self.assertEqual(previous_count, table.currentIndex().row())
+        self.assertEqual(description, table.currentIndex().column())
+        self.assertIs(table, self.app.focusWidget())
+
+    def test_even_and_odd_rows_use_the_same_background_source(self) -> None:
+        self.window._create_invoice()
+        model = self.window.editor.model
+        column = model.column_for_key("description")
+
+        self.assertIsNone(
+            model.data(model.index(0, column), Qt.ItemDataRole.BackgroundRole)
+        )
+        self.assertIsNone(
+            model.data(model.index(1, column), Qt.ItemDataRole.BackgroundRole)
+        )
+
+    def test_up_and_down_move_between_rows_while_editing(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        description_column = model.column_for_key("description")
+        first = model.index(0, description_column)
+        table.setCurrentIndex(first)
+        table.edit(first)
+        self.app.processEvents()
+
+        editor = self.app.focusWidget()
+        QTest.keyClicks(editor, "Dong thu nhat")
+        QTest.keyClick(editor, Qt.Key.Key_Down)
+        self.app.processEvents()
+
+        self.assertEqual("Dong thu nhat", model.data(first))
+        self.assertEqual(1, table.currentIndex().row())
+        self.assertEqual(description_column, table.currentIndex().column())
+
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Up)
+        self.app.processEvents()
+        self.assertEqual(0, table.currentIndex().row())
+        self.assertEqual(description_column, table.currentIndex().column())
+
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Tab)
+        self.app.processEvents()
+        self.assertEqual(model.column_for_key("product_code"), table.currentIndex().column())
+
+    def test_left_and_right_move_between_columns_in_both_modes(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        code_column = model.column_for_key("product_code")
+        unit_column = model.column_for_key("unit")
+        code_index = model.index(0, code_column)
+        table.setCurrentIndex(code_index)
+        table.edit(code_index)
+        self.app.processEvents()
+
+        QTest.keyClicks(self.app.focusWidget(), "SP-01")
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Right)
+        self.app.processEvents()
+
+        self.assertEqual("SP-01", model.data(code_index))
+        self.assertEqual(unit_column, table.currentIndex().column())
+        self.assertIs(table, self.app.focusWidget())
+
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Left)
+        self.app.processEvents()
+        self.assertEqual(code_column, table.currentIndex().column())
+
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Escape)
+        self.app.processEvents()
+        table.setFocus()
+        QTest.keyClick(table, Qt.Key.Key_Right)
+        self.app.processEvents()
+        self.assertEqual(unit_column, table.currentIndex().column())
+
+        QTest.keyClick(table, Qt.Key.Key_Left)
+        self.app.processEvents()
+        self.assertEqual(code_column, table.currentIndex().column())
+
+    def test_enter_moves_down_and_shift_enter_moves_up(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        description_column = model.column_for_key("description")
+        first = model.index(0, description_column)
+        table.setCurrentIndex(first)
+        table.edit(first)
+        self.app.processEvents()
+
+        QTest.keyClicks(self.app.focusWidget(), "Noi dung dong mot")
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Return)
+        self.app.processEvents()
+
+        self.assertEqual("Noi dung dong mot", model.data(first))
+        self.assertEqual(1, table.currentIndex().row())
+        self.assertEqual(description_column, table.currentIndex().column())
+
+        QTest.keyClick(
+            self.app.focusWidget(),
+            Qt.Key.Key_Return,
+            Qt.KeyboardModifier.ShiftModifier,
+        )
+        self.app.processEvents()
+        self.assertEqual(0, table.currentIndex().row())
+
+    def test_escape_cancels_current_edit(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        index = model.index(0, model.column_for_key("description"))
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Escape)
+        self.app.processEvents()
+        model.setData(index, "Noi dung goc")
+        table = self.window.editor.table
+        table.setCurrentIndex(index)
+        table.edit(index)
+        self.app.processEvents()
+
+        QTest.keyClicks(self.app.focusWidget(), "Noi dung tam")
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Escape)
+        self.app.processEvents()
+
+        self.assertEqual("Noi dung goc", model.data(index))
+
+    def test_typing_replaces_selected_cell_value(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        index = model.index(0, model.column_for_key("description"))
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Escape)
+        self.app.processEvents()
+        model.setData(index, "Gia tri cu")
+        table.setCurrentIndex(index)
+        table.setFocus()
+
+        QTest.keyClick(table, Qt.Key.Key_M)
+        self.app.processEvents()
+        QTest.keyClicks(self.app.focusWidget(), "oi")
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Tab)
+        self.app.processEvents()
+
+        self.assertEqual("moi", model.data(index))
+
+    def test_double_click_keeps_existing_text_without_selecting_all(self) -> None:
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        index = model.index(0, model.column_for_key("description"))
+        model.setData(index, "Noi dung can sua tiep")
+        table.setCurrentIndex(index)
+        table.setFocus()
+        self.app.processEvents()
+
+        QTest.mouseDClick(
+            table.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=table.visualRect(index).center(),
+        )
+        self.app.processEvents()
+
+        editor = self.app.focusWidget()
+        self.assertEqual("TableCellEditor", type(editor).__name__)
+        self.assertEqual("Noi dung can sua tiep", editor.text())
+        self.assertEqual(0, editor.selectionLength())
+        self.assertGreater(editor.cursorPosition(), 0)
+
+    def test_copy_paste_and_delete_rectangular_cells(self) -> None:
+        self.window._create_invoice()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        description_column = model.column_for_key("description")
+        code_column = model.column_for_key("product_code")
+        model.setData(model.index(0, description_column), "Sản phẩm A")
+        model.setData(model.index(0, code_column), "A-01")
+        selection = QItemSelection(
+            model.index(0, description_column), model.index(0, code_column)
+        )
+        table.selectionModel().select(
+            selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+        )
+
+        table.copy_selection()
+        self.assertEqual("Sản phẩm A\tA-01", QApplication.clipboard().text())
+
+        destination = model.index(1, description_column)
+        table.setCurrentIndex(destination)
+        QApplication.clipboard().setText("Sản phẩm B\tB-02\nSản phẩm C\tC-03")
+        table.paste_from_clipboard()
+        self.assertEqual("Sản phẩm B", model.data(destination))
+        self.assertEqual("B-02", model.data(model.index(1, code_column)))
+        self.assertEqual("Sản phẩm C", model.data(model.index(2, description_column)))
+        self.assertEqual("C-03", model.data(model.index(2, code_column)))
+
+        table.selectionModel().clearSelection()
+        table.setCurrentIndex(model.index(1, code_column))
+        table.clear_selection()
+        self.assertEqual("", model.data(model.index(1, code_column)))
+
+    def test_undo_redo_and_batch_paste_history(self) -> None:
+        self.window._create_invoice()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        description_column = model.column_for_key("description")
+        first = model.index(0, description_column)
+
+        model.setData(first, "Dữ liệu mới")
+        self.assertTrue(model.undo())
+        self.assertEqual("", model.data(first))
+        self.assertTrue(model.redo())
+        self.assertEqual("Dữ liệu mới", model.data(first))
+
+        model.load_items(model.invoice_id, [])
+        table.setCurrentIndex(first)
+        QApplication.clipboard().setText("Dòng 1\nDòng 2")
+        table.paste_from_clipboard()
+        self.assertEqual("Dòng 1", model.data(first))
+        self.assertEqual("Dòng 2", model.data(model.index(1, description_column)))
+
+        self.assertTrue(model.undo())
+        self.assertEqual("", model.data(first))
+        self.assertEqual("", model.data(model.index(1, description_column)))
+        self.assertTrue(model.redo())
+        self.assertEqual("Dòng 1", model.data(first))
+        self.assertEqual("Dòng 2", model.data(model.index(1, description_column)))
 
     def test_structured_ocr_rows_follow_stable_column_schema(self) -> None:
         self.window._create_invoice()

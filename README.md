@@ -24,7 +24,13 @@ $env:INVOICE_APP_DATA_DIR = "$PWD\.local-data"
 - Hiển thị thumbnail và xem ảnh cạnh bảng phiếu xuất kho.
 - Bảng nhập trực tiếp theo mẫu: tên/quy cách, mã số, đơn vị tính, số lượng yêu cầu,
   số lượng thực xuất, đơn giá và thành tiền.
-- Tab/Shift+Tab chuyển nhanh giữa các ô; Enter cũng chuyển sang ô kế tiếp.
+- Phím ↑/↓ chuyển nhanh giữa các dòng trong cùng một cột khi đang nhập.
+- Phím ←/→ xác nhận ô hiện tại và chuyển sang cột trái/phải.
+- Enter/Shift+Enter chuyển xuống/lên trong cùng cột.
+- Tab/Shift+Tab chuyển sang ô kế tiếp/trước đó và tự bỏ qua cột STT.
+- Gõ trực tiếp để thay nội dung ô; F2 sửa nội dung hiện có; Esc hủy chỉnh sửa.
+- Delete/Backspace xóa ô; Ctrl+C/Ctrl+V sao chép và dán vùng dữ liệu tương thích Excel.
+- Ctrl+Z/Ctrl+Y hoàn tác và làm lại; dán hoặc xóa nhiều ô được tính là một thao tác.
 - Tự tính thành tiền khi có số lượng thực xuất và đơn giá.
 - Có API `apply_ocr_rows()` để nhận các dòng dữ liệu có cấu trúc từ OCR sau này.
 - Cảnh báo khi rời hồ sơ có thay đổi chưa lưu.
