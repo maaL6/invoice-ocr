@@ -6,6 +6,7 @@ from PySide6.QtCore import QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -25,11 +26,13 @@ from PySide6.QtWidgets import (
 )
 
 from app.database.repositories import InvoiceRepository
+from app.database.product_repository import ProductRepository
 from app.domain.invoice import Invoice, InvoiceImage
 from app.services.image_service import ImageService, SUPPORTED_IMAGE_EXTENSIONS
 from app.ui.image_viewer import ImageViewer, OCR_STATUS_LABELS
 from app.ui.invoice_editor import InvoiceEditor
 from app.ui.invoice_table import InvoiceTableEditor
+from app.ui.product_catalog import ProductCatalogDialog
 
 
 class MainWindow(QMainWindow):
@@ -41,6 +44,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self.repository = repository
+        self.product_repository = ProductRepository(repository.database)
         self.image_service = image_service
         self.current_invoice: Invoice | None = None
         self.dirty = False
@@ -78,8 +82,9 @@ class MainWindow(QMainWindow):
         self.image_viewer.ocr_requested.connect(self._request_ocr)
         self.invoice_info = InvoiceEditor()
         self.invoice_info.changed.connect(self._mark_dirty)
-        self.editor = InvoiceTableEditor()
+        self.editor = InvoiceTableEditor(self.product_repository)
         self.editor.changed.connect(self._mark_dirty)
+        self.editor.product_lookup_requested.connect(self._choose_product)
 
         data_workspace = QWidget()
         data_workspace.setObjectName("dataWorkspace")
@@ -193,6 +198,10 @@ class MainWindow(QMainWindow):
         self.delete_action.setShortcut(QKeySequence("Ctrl+Delete"))
         self.delete_action.triggered.connect(self._delete_current)
 
+        self.catalog_action = QAction("Danh mục sản phẩm", self)
+        self.catalog_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        self.catalog_action.triggered.connect(self._open_product_catalog)
+
         self.exit_action = QAction("Thoát", self)
         self.exit_action.setShortcut(QKeySequence.StandardKey.Quit)
         self.exit_action.triggered.connect(self.close)
@@ -208,6 +217,7 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.toggle_sidebar_action)
         toolbar.addSeparator()
         toolbar.addAction(self.add_image_action)
+        toolbar.addAction(self.catalog_action)
         toolbar.addSeparator()
         toolbar.addAction(self.save_action)
         toolbar.addAction(self.delete_action)
@@ -218,6 +228,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.new_action)
         file_menu.addAction(self.open_action)
         file_menu.addAction(self.add_image_action)
+        file_menu.addAction(self.catalog_action)
         file_menu.addSeparator()
         file_menu.addAction(self.save_action)
         file_menu.addAction(self.delete_action)
@@ -226,6 +237,38 @@ class MainWindow(QMainWindow):
 
         view_menu = self.menuBar().addMenu("&Hiển thị")
         view_menu.addAction(self.toggle_sidebar_action)
+
+        data_menu = self.menuBar().addMenu("&Dữ liệu")
+        data_menu.addAction(self.catalog_action)
+
+    def _open_product_catalog(self) -> None:
+        ProductCatalogDialog(self.product_repository, parent=self).exec()
+
+    def _choose_product(self) -> None:
+        if self.current_invoice is None:
+            QMessageBox.information(
+                self, "Chưa có hồ sơ", "Hãy tạo hoặc mở một hồ sơ trước khi chọn sản phẩm."
+            )
+            return
+        if self.product_repository.count() == 0:
+            answer = QMessageBox.question(
+                self,
+                "Danh mục đang trống",
+                "Danh mục chưa có sản phẩm. Bạn có muốn mở danh mục để nhập bảng giá Excel không?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._open_product_catalog()
+            return
+        dialog = ProductCatalogDialog(
+            self.product_repository, select_mode=True, parent=self
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        product = dialog.selected_product()
+        if product is not None and self.editor.apply_product(product):
+            self.statusBar().showMessage(f"Đã điền sản phẩm: {product.name}", 3500)
 
     def _refresh_invoice_list(self, select_id: str | None = None) -> None:
         self._changing_selection = True

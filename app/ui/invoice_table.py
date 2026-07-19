@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
+from typing import Callable
 from uuid import uuid4
 
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QTimer, Qt, Signal
@@ -13,16 +14,22 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPen,
+    QStandardItem,
+    QStandardItemModel,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractItemDelegate,
     QApplication,
+    QCompleter,
     QFrame,
     QHeaderView,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QInputDialog,
     QMenu,
+    QPushButton,
     QStyle,
     QStyleFactory,
     QStyleOptionViewItem,
@@ -33,6 +40,8 @@ from PySide6.QtWidgets import (
 )
 
 from app.domain.invoice import InvoiceItem
+from app.domain.product import Product, normalize_product_text
+from app.database.product_repository import ProductRepository
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +160,8 @@ class InvoiceTableModel(QAbstractTableModel):
         if str(getattr(item, column.key)) == text:
             return False
         self._record_before_change()
+        if column.key == "description" and item.product_id is not None:
+            item.product_id = None
         setattr(item, column.key, text)
         self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
 
@@ -286,11 +297,31 @@ class InvoiceTableModel(QAbstractTableModel):
                     id=str(uuid4()),
                     invoice_id=self.invoice_id,
                     line_number=line_number,
+                    product_id=str(row.get("product_id") or "") or None,
                     **values,
                 )
             )
         self.load_items(self.invoice_id, items)
         self.content_changed.emit()
+
+    def apply_product(self, row: int, product: Product) -> bool:
+        if not 0 <= row < len(self._items):
+            return False
+        self._record_before_change()
+        item = self._items[row]
+        item.product_id = product.id
+        item.description = product.name
+        item.product_code = product.code
+        item.unit = product.unit
+        item.unit_price = product.unit_price
+        self.recalculate_amount(row, clear_when_incomplete=True)
+        first = self.index(row, self.column_for_key("description"))
+        last = self.index(row, self.column_for_key("unit_price"))
+        self.dataChanged.emit(first, last, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+        if row == len(self._items) - 1:
+            self.ensure_row_count(len(self._items) + 1)
+        self.content_changed.emit()
+        return True
 
     @staticmethod
     def column_for_key(key: str) -> int:
@@ -371,13 +402,238 @@ class TableCellEditor(QLineEdit):
         super().keyPressEvent(event)
 
 
+@dataclass(frozen=True, slots=True)
+class ProductNameSuggestion:
+    name: str
+    products: tuple[Product, ...]
+
+
+class ProductSuggestionDelegate(QStyledItemDelegate):
+    NORMAL_TEXT_COLOR = QColor("#17202a")
+    SELECTED_TEXT_COLOR = QColor("#0b3558")
+    NORMAL_BACKGROUND_COLOR = QColor("#ffffff")
+    SELECTED_BACKGROUND_COLOR = QColor("#dceeff")
+    HOVER_BACKGROUND_COLOR = QColor("#edf6ff")
+
+    def __init__(
+        self, query_provider: Callable[[], str], parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.query_provider = query_provider
+
+    @staticmethod
+    def completion_parts(name: str, query: str) -> tuple[str, str]:
+        typed_length = min(len(query.strip()), len(name))
+        return name[:typed_length], name[typed_length:]
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        clean = QStyleOptionViewItem(option)
+        self.initStyleOption(clean, index)
+        name = clean.text
+        clean.text = ""
+        style = clean.widget.style() if clean.widget is not None else QApplication.style()
+        if clean.state & QStyle.StateFlag.State_Selected:
+            background = self.SELECTED_BACKGROUND_COLOR
+        elif clean.state & QStyle.StateFlag.State_MouseOver:
+            background = self.HOVER_BACKGROUND_COLOR
+        else:
+            background = self.NORMAL_BACKGROUND_COLOR
+        painter.fillRect(option.rect, background)
+        text_rect = style.subElementRect(
+            QStyle.SubElement.SE_ItemViewItemText, clean, clean.widget
+        ).adjusted(8, 0, -8, 0)
+        color = (
+            self.SELECTED_TEXT_COLOR
+            if clean.state & QStyle.StateFlag.State_Selected
+            else self.NORMAL_TEXT_COLOR
+        )
+        painter.save()
+        painter.setPen(color)
+        normal_font = clean.font
+        normal_font.setBold(False)
+        painter.setFont(normal_font)
+        typed_part, suggested_part = self.completion_parts(
+            name, self.query_provider()
+        )
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            typed_part,
+        )
+        prefix_width = painter.fontMetrics().horizontalAdvance(typed_part)
+        bold_font = clean.font
+        bold_font.setBold(True)
+        painter.setFont(bold_font)
+        remaining_rect = text_rect.adjusted(prefix_width, 0, 0, 0)
+        painter.drawText(
+            remaining_rect,
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            suggested_part,
+        )
+        painter.restore()
+
+
+class ProductSuggestionEditor(TableCellEditor):
+    suggestion_accepted = Signal(object)
+
+    def __init__(
+        self, repository: ProductRepository, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.repository = repository
+        self._suggestions: list[ProductNameSuggestion] = []
+        self._suggestion_model = QStandardItemModel(self)
+        self.completer = QCompleter(self._suggestion_model, self)
+        self.completer.setWidget(self)
+        self.completer.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        self.completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.completer.setMaxVisibleItems(8)
+        self.completer.popup().setItemDelegate(
+            ProductSuggestionDelegate(self.text, self.completer.popup())
+        )
+        self.completer.popup().setStyleSheet(
+            """
+            QListView {
+                background: #ffffff;
+                color: #17202a;
+                border: 1px solid #9fb4c8;
+                border-radius: 4px;
+                outline: 0;
+                padding: 2px;
+            }
+            QListView::item {
+                background: #ffffff;
+                color: #17202a;
+                min-height: 28px;
+                padding: 4px 8px;
+            }
+            QListView::item:selected {
+                background: #dceeff;
+                color: #0b3558;
+            }
+            QListView::item:hover {
+                background: #edf6ff;
+                color: #0b3558;
+            }
+            """
+        )
+        self.completer.popup().setMinimumWidth(440)
+        self.completer.activated[QModelIndex].connect(self._activate_index)
+
+        self._suggestion_timer = QTimer(self)
+        self._suggestion_timer.setSingleShot(True)
+        self._suggestion_timer.setInterval(150)
+        self._suggestion_timer.timeout.connect(self._refresh_suggestions)
+        self.textEdited.connect(lambda: self._suggestion_timer.start())
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Hide:
+            self._suggestion_timer.stop()
+            self.completer.popup().hide()
+        if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            popup = self.completer.popup()
+            if popup.isVisible():
+                if event.key() == Qt.Key.Key_Escape:
+                    popup.hide()
+                    event.accept()
+                    return True
+                if event.key() == Qt.Key.Key_Tab and not (
+                    event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                ):
+                    current = popup.currentIndex()
+                    if current.isValid():
+                        self._activate_index(current)
+                        event.accept()
+                        return True
+        return super().event(event)
+
+    def _refresh_suggestions(self) -> None:
+        if len(normalize_product_text(self.text())) < 2:
+            self.completer.popup().hide()
+            return
+        try:
+            products = self.repository.suggest_products(self.text(), limit=32)
+        except Exception:
+            self.completer.popup().hide()
+            return
+        grouped: dict[str, list[Product]] = {}
+        order: list[str] = []
+        for product in products:
+            key = normalize_product_text(product.name)
+            if key not in grouped:
+                grouped[key] = []
+                order.append(key)
+            grouped[key].append(product)
+        self._suggestions = [
+            ProductNameSuggestion(grouped[key][0].name, tuple(grouped[key]))
+            for key in order[:8]
+        ]
+        self._suggestion_model.clear()
+        for suggestion in self._suggestions:
+            item = QStandardItem(suggestion.name)
+            item.setEditable(False)
+            item.setData(suggestion, Qt.ItemDataRole.UserRole)
+            self._suggestion_model.appendRow(item)
+        if not self._suggestions:
+            self.completer.popup().hide()
+            return
+        self.completer.complete()
+        first = self._suggestion_model.index(0, 0)
+        self.completer.popup().setCurrentIndex(first)
+
+    def _activate_index(self, index: QModelIndex) -> None:
+        suggestion = index.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(suggestion, ProductNameSuggestion):
+            return
+        self.completer.popup().hide()
+        self.suggestion_accepted.emit(suggestion)
+
+    def accept_current_suggestion(self) -> bool:
+        current = self.completer.popup().currentIndex()
+        if not current.isValid():
+            return False
+        self._activate_index(current)
+        return True
+
+
 class SelectAllDelegate(QStyledItemDelegate):
     CURRENT_CELL_COLOR = QColor("#1976b9")
+
+    def __init__(
+        self,
+        product_repository: ProductRepository | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.product_repository = product_repository
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if isinstance(watched, TableCellEditor) and event.type() == QEvent.Type.KeyPress:
             key_event = event if isinstance(event, QKeyEvent) else None
             if key_event is not None:
+                if (
+                    isinstance(watched, ProductSuggestionEditor)
+                    and watched.completer.popup().isVisible()
+                ):
+                    if key_event.key() in (
+                        Qt.Key.Key_Return,
+                        Qt.Key.Key_Enter,
+                        Qt.Key.Key_Tab,
+                    ) and not (
+                        key_event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                    ):
+                        if watched.accept_current_suggestion():
+                            key_event.accept()
+                            return True
+                    if key_event.key() == Qt.Key.Key_Escape:
+                        watched.completer.popup().hide()
+                        key_event.accept()
+                        return True
                 is_previous = key_event.key() == Qt.Key.Key_Backtab or (
                     key_event.key() == Qt.Key.Key_Tab
                     and key_event.modifiers() & Qt.KeyboardModifier.ShiftModifier
@@ -398,7 +654,16 @@ class SelectAllDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index: QModelIndex,
     ) -> QWidget:
-        editor = TableCellEditor(parent)
+        is_description = index.column() == InvoiceTableModel.column_for_key("description")
+        if is_description and self.product_repository is not None:
+            editor = ProductSuggestionEditor(self.product_repository, parent)
+            editor.suggestion_accepted.connect(
+                lambda suggestion, active_editor=editor, row=index.row(): self._apply_suggestion(
+                    active_editor, row, suggestion
+                )
+            )
+        else:
+            editor = TableCellEditor(parent)
         editor.setObjectName("tableCellEditor")
         editor.setFrame(False)
         editor.setAutoFillBackground(True)
@@ -408,6 +673,47 @@ class SelectAllDelegate(QStyledItemDelegate):
             )
         )
         return editor
+
+    def _apply_suggestion(
+        self,
+        editor: ProductSuggestionEditor,
+        row: int,
+        suggestion: ProductNameSuggestion,
+    ) -> None:
+        table = self.parent()
+        if not isinstance(table, QTableView):
+            return
+        products = list(suggestion.products)
+        if len(products) == 1:
+            product = products[0]
+        else:
+            labels = [
+                f"{item.unit or '—'} • {item.unit_price or 'chưa có giá'} • {item.code}"
+                for item in products
+            ]
+            selected, accepted = QInputDialog.getItem(
+                table,
+                "Chọn đúng sản phẩm",
+                f"“{suggestion.name}” có nhiều lựa chọn:",
+                labels,
+                0,
+                False,
+            )
+            if not accepted:
+                return
+            product = products[labels.index(selected)]
+        editor.blockSignals(True)
+        editor.setText(product.name)
+        editor.blockSignals(False)
+        self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+        model = table.model()
+        if not isinstance(model, InvoiceTableModel):
+            return
+        if model.apply_product(row, product):
+            quantity = model.index(row, model.column_for_key("actual_quantity"))
+            table.setCurrentIndex(quantity)
+            table.scrollTo(quantity, QAbstractItemView.ScrollHint.EnsureVisible)
+            table.setFocus()
 
     def setEditorData(self, editor: QWidget, index: QModelIndex) -> None:
         super().setEditorData(editor, index)
@@ -513,7 +819,11 @@ class SelectAllDelegate(QStyledItemDelegate):
 
 
 class InvoiceTableView(QTableView):
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        product_repository: ProductRepository | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         # Tránh focus indicator màu cam không nhất quán của Windows native style.
         self._spreadsheet_style = QStyleFactory.create("Fusion")
@@ -529,7 +839,7 @@ class InvoiceTableView(QTableView):
             | QAbstractItemView.EditTrigger.EditKeyPressed
             | QAbstractItemView.EditTrigger.AnyKeyPressed
         )
-        self.setItemDelegate(SelectAllDelegate(self))
+        self.setItemDelegate(SelectAllDelegate(product_repository, self))
         self.verticalHeader().setVisible(False)
         self.horizontalHeader().setMinimumHeight(76)
         self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -825,28 +1135,45 @@ class InvoiceTableView(QTableView):
 
 class InvoiceTableEditor(QFrame):
     changed = Signal()
+    product_lookup_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        product_repository: ProductRepository | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("tablePanel")
         title = QLabel("Bảng phiếu xuất kho")
         title.setObjectName("panelTitle")
         hint = QLabel(
-            "Chuột phải: chèn/xóa hàng, ẩn/hiện cột • Bấm STT: chọn cả hàng • Ctrl+C/V • Ctrl+Z"
+            "Gõ tên để nhận gợi ý từ danh mục • Chọn gợi ý để điền mã, đơn vị và giá"
         )
         hint.setObjectName("mutedText")
+        lookup_button = QPushButton("Tra sản phẩm…")
+        lookup_button.setObjectName("subtleButton")
+        lookup_button.clicked.connect(self.product_lookup_requested.emit)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        title_group = QVBoxLayout()
+        title_group.setContentsMargins(0, 0, 0, 0)
+        title_group.setSpacing(2)
+        title_group.addWidget(title)
+        title_group.addWidget(hint)
+        header.addLayout(title_group, 1)
+        header.addWidget(lookup_button)
 
         self.model = InvoiceTableModel(self)
         self.model.content_changed.connect(self.changed)
-        self.table = InvoiceTableView(self)
+        self.table = InvoiceTableView(product_repository, self)
         self.table.setModel(self.model)
         for index, column in enumerate(INVOICE_COLUMNS):
             self.table.setColumnWidth(index, column.width)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 16, 14, 14)
-        layout.addWidget(title)
-        layout.addWidget(hint)
+        layout.addLayout(header)
         layout.addSpacing(8)
         layout.addWidget(self.table, 1)
         self.setEnabled(False)
@@ -865,3 +1192,14 @@ class InvoiceTableEditor(QFrame):
 
     def apply_ocr_rows(self, rows: list[dict[str, object]]) -> None:
         self.model.apply_structured_rows(rows)
+
+    def apply_product(self, product: Product) -> bool:
+        current = self.table.currentIndex()
+        row = current.row() if current.isValid() else 0
+        applied = self.model.apply_product(row, product)
+        if applied:
+            quantity = self.model.index(row, self.model.column_for_key("actual_quantity"))
+            self.table.setCurrentIndex(quantity)
+            self.table.scrollTo(quantity, QAbstractItemView.ScrollHint.EnsureVisible)
+            self.table.setFocus()
+        return applied

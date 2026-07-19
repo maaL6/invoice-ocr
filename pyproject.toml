@@ -7,7 +7,7 @@ name = "invoice-manager"
 version = "0.1.0"
 description = "Ứng dụng desktop quản lý và nhập liệu hóa đơn"
 requires-python = ">=3.10"
-dependencies = ["PySide6>=6.8,<7"]
+dependencies = ["PySide6>=6.8,<7", "openpyxl>=3.1,<4"]
 
 [project.scripts]
 invoice-manager = "app.main:main"

@@ -79,6 +79,88 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_invoice_images_ocr_status
         ON invoice_images(ocr_status, display_order);
     """,
+    """
+    CREATE TABLE product_imports (
+        id TEXT PRIMARY KEY,
+        source_path TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        sheet_name TEXT NOT NULL,
+        imported_at TEXT NOT NULL,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        created_count INTEGER NOT NULL DEFAULT 0,
+        updated_count INTEGER NOT NULL DEFAULT 0,
+        unchanged_count INTEGER NOT NULL DEFAULT 0,
+        price_change_count INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE products (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        normalized_name TEXT NOT NULL,
+        product_key TEXT NOT NULL UNIQUE,
+        category TEXT NOT NULL DEFAULT '',
+        unit TEXT NOT NULL DEFAULT '',
+        origin TEXT NOT NULL DEFAULT '',
+        specification TEXT NOT NULL DEFAULT '',
+        print_yield TEXT NOT NULL DEFAULT '',
+        unit_price TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        effective_date TEXT NOT NULL DEFAULT '',
+        source_import_id TEXT REFERENCES product_imports(id) ON DELETE SET NULL,
+        source_row INTEGER,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX idx_products_normalized_name ON products(normalized_name);
+    CREATE INDEX idx_products_category ON products(category, normalized_name);
+
+    CREATE TABLE product_aliases (
+        id TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        alias_text TEXT NOT NULL,
+        normalized_alias TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
+        confidence REAL NOT NULL DEFAULT 1.0,
+        created_at TEXT NOT NULL,
+        UNIQUE(product_id, normalized_alias)
+    );
+
+    CREATE INDEX idx_product_aliases_normalized ON product_aliases(normalized_alias);
+
+    CREATE TABLE product_price_history (
+        id TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        unit_price TEXT NOT NULL,
+        effective_date TEXT NOT NULL DEFAULT '',
+        source_import_id TEXT REFERENCES product_imports(id) ON DELETE SET NULL,
+        source_row INTEGER,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX idx_product_price_history_product
+        ON product_price_history(product_id, created_at DESC);
+
+    CREATE TABLE product_import_rows (
+        id TEXT PRIMARY KEY,
+        import_id TEXT NOT NULL REFERENCES product_imports(id) ON DELETE CASCADE,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        source_row INTEGER NOT NULL,
+        source_name TEXT NOT NULL,
+        product_key TEXT NOT NULL,
+        outcome TEXT NOT NULL
+    );
+
+    CREATE INDEX idx_product_import_rows_import
+        ON product_import_rows(import_id, source_row);
+    CREATE INDEX idx_product_import_rows_product
+        ON product_import_rows(product_id, import_id);
+
+    ALTER TABLE invoice_items ADD COLUMN product_id TEXT REFERENCES products(id);
+    CREATE INDEX idx_invoice_items_product ON invoice_items(product_id);
+    """,
 )
 
 

@@ -195,13 +195,15 @@ class InvoiceRepository:
                     unit_price=item.unit_price,
                     amount=item.amount,
                     notes=item.notes,
+                    product_id=item.product_id,
                 )
                 connection.execute(
                     """
                     INSERT INTO invoice_items(
                         id, invoice_id, line_number, description, product_code, unit,
-                        requested_quantity, actual_quantity, unit_price, amount, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        requested_quantity, actual_quantity, unit_price, amount, notes,
+                        product_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         saved.id,
@@ -215,6 +217,7 @@ class InvoiceRepository:
                         saved.unit_price,
                         saved.amount,
                         saved.notes,
+                        saved.product_id,
                     ),
                 )
                 saved_items.append(saved)

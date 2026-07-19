@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from app.database.connection import Database
+from app.database.migrations import MIGRATIONS
 from app.database.repositories import InvoiceRepository
 from app.domain.invoice import InvoiceItem
 
@@ -37,6 +38,27 @@ class InvoiceRepositoryTest(unittest.TestCase):
         self.repository.database.initialize()
         self.repository.database.initialize()
         self.assertEqual([], self.repository.list_all())
+
+    def test_product_catalog_migration_upgrades_phase_one_database(self) -> None:
+        legacy_database = Database(Path(self.temp_dir.name) / "legacy.sqlite3")
+        with legacy_database.connect() as connection:
+            for version, script in enumerate(MIGRATIONS[:3], start=1):
+                connection.executescript(script)
+                connection.execute(f"PRAGMA user_version = {version}")
+
+        legacy_database.initialize()
+
+        with legacy_database.connect() as connection:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            product_table = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='products'"
+            ).fetchone()
+            invoice_item_columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(invoice_items)")
+            }
+        self.assertEqual(len(MIGRATIONS), version)
+        self.assertIsNotNone(product_table)
+        self.assertIn("product_id", invoice_item_columns)
 
     def test_replace_and_reload_invoice_items(self) -> None:
         invoice = self.repository.create()

@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -14,8 +15,14 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app.database.connection import Database  # noqa: E402
 from app.database.repositories import InvoiceRepository  # noqa: E402
+from app.domain.product import ProductImportRow  # noqa: E402
 from app.services.image_service import ImageService  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
+from app.ui.invoice_table import (  # noqa: E402
+    ProductSuggestionDelegate,
+    ProductSuggestionEditor,
+    TableCellEditor,
+)
 
 
 class MainWindowWorkflowTest(unittest.TestCase):
@@ -443,7 +450,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.app.processEvents()
 
         editor = self.app.focusWidget()
-        self.assertEqual("TableCellEditor", type(editor).__name__)
+        self.assertIsInstance(editor, TableCellEditor)
         self.assertEqual("Noi dung can sua tiep", editor.text())
         self.assertEqual(0, editor.selectionLength())
         self.assertGreater(editor.cursorPosition(), 0)
@@ -544,6 +551,194 @@ class MainWindowWorkflowTest(unittest.TestCase):
             0, self.window.editor.model.column_for_key("description")
         )
         self.assertEqual("Vật tư từ bảng", self.window.editor.model.data(reloaded))
+
+    def test_catalog_product_fills_and_persists_invoice_row(self) -> None:
+        self.window.product_repository.import_rows(
+            [
+                ProductImportRow(
+                    source_row=58,
+                    name="Giấy Double A ĐL80",
+                    category="Văn phòng phẩm > Giấy",
+                    unit="Ram",
+                    origin="Thai",
+                    specification="Định lượng 80gsm",
+                    unit_price="98000",
+                )
+            ],
+            source_path="bang-gia.xlsx",
+            sheet_name="Bảng giá",
+        )
+        product = self.window.product_repository.list_all()[0]
+        self.window._create_invoice()
+        invoice_id = self.window.current_invoice.id
+
+        self.assertTrue(self.window.editor.apply_product(product))
+        model = self.window.editor.model
+        quantity = model.index(0, model.column_for_key("actual_quantity"))
+        model.setData(quantity, "2")
+        self.assertEqual(
+            "196000", model.data(model.index(0, model.column_for_key("amount")))
+        )
+        self.assertTrue(self.window._save_current())
+
+        self.window._load_invoice(invoice_id)
+        item = self.window.editor.invoice_items()[0]
+        self.assertEqual(product.id, item.product_id)
+        self.assertEqual(product.code, item.product_code)
+        self.assertEqual("98000", item.unit_price)
+
+    def test_editing_linked_product_name_unlinks_without_clearing_values(self) -> None:
+        self.window.product_repository.import_rows(
+            [
+                ProductImportRow(
+                    source_row=2,
+                    name="Giấy A4",
+                    unit="Ram",
+                    unit_price="70000",
+                )
+            ],
+            source_path="bang-gia.xlsx",
+            sheet_name="Bảng giá",
+        )
+        product = self.window.product_repository.list_all()[0]
+        self.window._create_invoice()
+        self.window.editor.apply_product(product)
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+
+        model.setData(description, "Giấy A4 nhập thủ công")
+
+        item = self.window.editor.invoice_items()[0]
+        self.assertIsNone(item.product_id)
+        self.assertEqual(product.code, item.product_code)
+        self.assertEqual("Ram", item.unit)
+        self.assertEqual("70000", item.unit_price)
+
+    def test_inline_product_suggestion_shows_name_only_and_applies_four_fields(self) -> None:
+        self.window.product_repository.import_rows(
+            [
+                ProductImportRow(
+                    source_row=58,
+                    name="Giấy Double A ĐL80",
+                    unit="Ram",
+                    unit_price="98000",
+                )
+            ],
+            source_path="bang-gia.xlsx",
+            sheet_name="Bảng giá",
+        )
+        product = self.window.product_repository.list_all()[0]
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        table = self.window.editor.table
+        description = model.index(0, model.column_for_key("description"))
+        table.setCurrentIndex(description)
+        table.edit(description)
+        self.app.processEvents()
+        editor = QApplication.focusWidget()
+        self.assertIsInstance(editor, ProductSuggestionEditor)
+        assert isinstance(editor, ProductSuggestionEditor)
+        editor.setText("Giay")
+        editor._refresh_suggestions()
+
+        self.assertTrue(editor._suggestions)
+        self.assertEqual("Giấy Double A ĐL80", editor._suggestions[0].name)
+        self.assertEqual(
+            "Giấy Double A ĐL80",
+            editor._suggestion_model.index(0, 0).data(Qt.ItemDataRole.DisplayRole),
+        )
+        self.assertTrue(editor.completer.popup().isVisible())
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        self.app.processEvents()
+
+        item = self.window.editor.invoice_items()[0]
+        self.assertEqual(product.name, item.description)
+        self.assertEqual(product.code, item.product_code)
+        self.assertEqual(product.unit, item.unit)
+        self.assertEqual(product.unit_price, item.unit_price)
+        self.assertEqual(product.id, item.product_id)
+
+    def test_suggestion_delegate_bolds_only_the_untyped_suffix(self) -> None:
+        self.assertEqual(
+            ("Giấy", " Double A ĐL80"),
+            ProductSuggestionDelegate.completion_parts("Giấy Double A ĐL80", "Giay"),
+        )
+        self.assertEqual("#17202a", ProductSuggestionDelegate.NORMAL_TEXT_COLOR.name())
+        self.assertEqual("#0b3558", ProductSuggestionDelegate.SELECTED_TEXT_COLOR.name())
+        self.assertEqual("#ffffff", ProductSuggestionDelegate.NORMAL_BACKGROUND_COLOR.name())
+        self.assertEqual("#dceeff", ProductSuggestionDelegate.SELECTED_BACKGROUND_COLOR.name())
+
+    def test_escape_closes_suggestions_before_canceling_cell_edit(self) -> None:
+        self.window.product_repository.import_rows(
+            [ProductImportRow(source_row=1, name="Giấy A4", unit="Ram", unit_price="70000")],
+            source_path="bang-gia.xlsx",
+            sheet_name="Bảng giá",
+        )
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        index = model.index(0, model.column_for_key("description"))
+        table = self.window.editor.table
+        table.setCurrentIndex(index)
+        table.edit(index)
+        self.app.processEvents()
+        editor = QApplication.focusWidget()
+        self.assertIsInstance(editor, ProductSuggestionEditor)
+        assert isinstance(editor, ProductSuggestionEditor)
+        editor.setText("Giay")
+        editor._refresh_suggestions()
+        self.assertTrue(editor.completer.popup().isVisible())
+
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
+        self.app.processEvents()
+
+        self.assertFalse(editor.completer.popup().isVisible())
+        self.assertEqual("", model.data(index))
+        self.assertFalse(editor.isHidden())
+
+    def test_duplicate_suggestion_name_requires_variant_confirmation(self) -> None:
+        self.window.product_repository.import_rows(
+            [
+                ProductImportRow(1, "Laser HP (CF283A)", unit="Hộp", unit_price="2389000"),
+                ProductImportRow(2, "Laser HP (CF283A)", unit="Lần", unit_price="95000"),
+            ],
+            source_path="bang-gia.xlsx",
+            sheet_name="Bảng giá",
+        )
+        self.window._create_invoice()
+        self.window.show()
+        self.app.processEvents()
+        model = self.window.editor.model
+        index = model.index(0, model.column_for_key("description"))
+        table = self.window.editor.table
+        table.setCurrentIndex(index)
+        table.edit(index)
+        self.app.processEvents()
+        editor = QApplication.focusWidget()
+        self.assertIsInstance(editor, ProductSuggestionEditor)
+        assert isinstance(editor, ProductSuggestionEditor)
+        editor.setText("Laser HP CF283A")
+        editor._refresh_suggestions()
+        suggestion = editor._suggestions[0]
+        self.assertEqual(1, editor._suggestion_model.rowCount())
+        self.assertEqual(2, len(suggestion.products))
+        refill = next(product for product in suggestion.products if product.unit == "Lần")
+        refill_label = f"{refill.unit} • {refill.unit_price} • {refill.code}"
+
+        with patch(
+            "app.ui.invoice_table.QInputDialog.getItem",
+            return_value=(refill_label, True),
+        ):
+            editor.suggestion_accepted.emit(suggestion)
+            self.app.processEvents()
+
+        item = self.window.editor.invoice_items()[0]
+        self.assertEqual("Lần", item.unit)
+        self.assertEqual("95000", item.unit_price)
+        self.assertEqual(refill.id, item.product_id)
 
 
 if __name__ == "__main__":

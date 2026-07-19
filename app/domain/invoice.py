@@ -62,6 +62,7 @@ class InvoiceItem:
     unit_price: str = ""
     amount: str = ""
     notes: str = ""
+    product_id: str | None = None
 
     def has_content(self) -> bool:
         return any(

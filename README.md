@@ -39,7 +39,29 @@ $env:INVOICE_APP_DATA_DIR = "$PWD\.local-data"
 - Ctrl+Z/Ctrl+Y hoàn tác và làm lại; dán hoặc xóa nhiều ô được tính là một thao tác.
 - Tự tính thành tiền khi có số lượng thực xuất và đơn giá.
 - Có API `apply_ocr_rows()` để nhận các dòng dữ liệu có cấu trúc từ OCR sau này.
+- Có danh mục sản phẩm dùng chung, tìm kiếm được cả khi gõ không dấu.
+- Nhập bảng giá `.xlsx`/`.xlsm` qua bước xem trước, tự nhận diện nhóm, tên, đơn vị,
+  xuất xứ, quy cách, đơn giá và ghi chú từ file mẫu nhiều vùng tiêu đề.
+- Import lại cùng sản phẩm sẽ cập nhật dữ liệu, giữ lịch sử giá và không xóa thông tin
+  đang có khi ô tương ứng trong file mới bị bỏ trống.
+- Chọn sản phẩm từ danh mục để tự điền tên/quy cách, mã nội bộ, đơn vị và đơn giá
+  vào bảng mặt hàng; liên kết `product_id` được giữ khi lưu hồ sơ.
+- Khi sửa cột tên trên bảng chính, danh sách gợi ý chỉ hiển thị tên sản phẩm;
+  phần tên còn lại được in đậm. Enter/Tab xác nhận và tự điền tên, mã, đơn vị, giá.
+- Có thể nhập tên tự do. Sửa tên của dòng đã liên kết sẽ bỏ `product_id` nhưng giữ
+  nguyên mã, đơn vị và giá để tránh mất dữ liệu ngoài ý muốn.
+- Mã nội bộ được cấp tuần tự theo dạng `SP-000001` và không thay đổi khi import lại.
+- Lưu tên chuẩn hóa và bí danh đã xác nhận để làm nền cho ánh xạ tên sản phẩm OCR.
 - Cảnh báo khi rời hồ sơ có thay đổi chưa lưu.
+
+## Nhập bảng giá sản phẩm
+
+1. Mở **Dữ liệu → Danh mục sản phẩm** hoặc bấm **Danh mục sản phẩm** trên thanh công cụ.
+2. Chọn **Nhập từ Excel…** và chọn file `.xlsx`/`.xlsm`.
+3. Kiểm tra các dòng hợp lệ, cảnh báo và dòng bị bỏ qua trong màn hình xem trước.
+4. Xác nhận import. Khi nhập hóa đơn, bấm **Tra sản phẩm…** để tìm và tự điền dữ liệu.
+
+File Excel `.xls` đời cũ chưa được đọc trực tiếp; hãy mở và lưu lại thành `.xlsx` trước khi nhập.
 
 ## Chạy kiểm thử
 
