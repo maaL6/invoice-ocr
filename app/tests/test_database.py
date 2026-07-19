@@ -56,9 +56,22 @@ class InvoiceRepositoryTest(unittest.TestCase):
             invoice_item_columns = {
                 str(row[1]) for row in connection.execute("PRAGMA table_info(invoice_items)")
             }
+            image_columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(invoice_images)")
+            }
         self.assertEqual(len(MIGRATIONS), version)
         self.assertIsNotNone(product_table)
         self.assertIn("product_id", invoice_item_columns)
+        self.assertTrue(
+            {
+                "thumbnail_relative_path",
+                "processed_relative_path",
+                "rotation",
+                "crop_points",
+                "preset",
+                "original_checksum",
+            }.issubset(image_columns)
+        )
 
     def test_replace_and_reload_invoice_items(self) -> None:
         invoice = self.repository.create()

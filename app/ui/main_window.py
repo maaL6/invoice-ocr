@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QSize, QTimer, Qt
+from PySide6.QtCore import QSize, QThreadPool, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -29,6 +32,8 @@ from app.database.repositories import InvoiceRepository
 from app.database.product_repository import ProductRepository
 from app.domain.invoice import Invoice, InvoiceImage
 from app.services.image_service import ImageService, SUPPORTED_IMAGE_EXTENSIONS
+from app.services.image_processing import ImageEditRecipe
+from app.ui.background_task import BackgroundTask
 from app.ui.image_viewer import ImageViewer, OCR_STATUS_LABELS
 from app.ui.invoice_editor import InvoiceEditor
 from app.ui.invoice_table import InvoiceTableEditor
@@ -49,6 +54,17 @@ class MainWindow(QMainWindow):
         self.current_invoice: Invoice | None = None
         self.dirty = False
         self._changing_selection = False
+        self._selected_image: InvoiceImage | None = None
+        self._editing_image: InvoiceImage | None = None
+        self._edit_recipe = ImageEditRecipe()
+        self._thread_pool = QThreadPool.globalInstance()
+        self._background_tasks: dict[str, BackgroundTask] = {}
+        self._background_callbacks: dict[
+            str, tuple[Callable[[object], None], Callable[[str], None]]
+        ] = {}
+        self._preview_generation = 0
+        self._image_save_pending = False
+        self._image_import_pending = False
 
         self.setWindowTitle("Quản lý hóa đơn")
         self.setMinimumSize(1200, 680)
@@ -80,6 +96,15 @@ class MainWindow(QMainWindow):
         self.sidebar = self._build_sidebar()
         self.image_viewer = ImageViewer()
         self.image_viewer.ocr_requested.connect(self._request_ocr)
+        self.image_viewer.edit_requested.connect(self._begin_image_edit)
+        self.image_viewer.rotation_requested.connect(self._rotate_image_edit)
+        self.image_viewer.crop_toggled.connect(self._toggle_crop_edit)
+        self.image_viewer.detect_requested.connect(self._detect_document)
+        self.image_viewer.preset_changed.connect(self._change_image_preset)
+        self.image_viewer.compare_toggled.connect(self._compare_original)
+        self.image_viewer.save_edit_requested.connect(self._save_image_edit)
+        self.image_viewer.cancel_edit_requested.connect(self._cancel_image_edit)
+        self.image_viewer.reset_edit_requested.connect(self._reset_image_edit)
         self.invoice_info = InvoiceEditor()
         self.invoice_info.changed.connect(self._mark_dirty)
         self.editor = InvoiceTableEditor(self.product_repository)
@@ -300,7 +325,7 @@ class MainWindow(QMainWindow):
         if self.current_invoice is None:
             return
         for order, image in enumerate(self.repository.list_images(self.current_invoice.id), start=1):
-            path = self.image_service.absolute_path(image)
+            path = self.image_service.thumbnail_path(image)
             pixmap = QPixmap(str(path))
             icon = QIcon(
                 pixmap.scaled(
@@ -426,32 +451,355 @@ class MainWindow(QMainWindow):
             self._import_images([Path(path) for path in paths])
 
     def _import_images(self, paths: list[Path]) -> None:
-        if self.current_invoice is None:
+        if self.current_invoice is None or self._image_import_pending:
             return
-        imported, errors = self.image_service.import_images(self.current_invoice.id, paths)
-        self._refresh_images(select_first=False)
-        if imported:
-            self.image_list.setCurrentRow(max(0, self.image_list.count() - len(imported)))
-            self._refresh_invoice_list(self.current_invoice.id)
-            self.statusBar().showMessage(f"Đã thêm {len(imported)} ảnh", 3500)
-        if errors:
-            QMessageBox.warning(self, "Một số ảnh chưa được thêm", "\n".join(errors))
+        invoice_id = self.current_invoice.id
+        source_paths = list(paths)
+        self._image_import_pending = True
+        self._set_image_edit_locked(True)
+        self.statusBar().showMessage(f"Đang thêm {len(source_paths)} ảnh…")
+
+        def succeeded(result: object) -> None:
+            imported, errors = result  # type: ignore[misc]
+            self._image_import_pending = False
+            self._set_image_edit_locked(self._editing_image is not None)
+            if self.current_invoice is not None and self.current_invoice.id == invoice_id:
+                self._refresh_images(select_first=False)
+                if imported:
+                    self.image_list.setCurrentRow(
+                        max(0, self.image_list.count() - len(imported))
+                    )
+                    self._refresh_invoice_list(invoice_id)
+                    self.statusBar().showMessage(
+                        f"Đã thêm {len(imported)} ảnh", 3500
+                    )
+            if errors:
+                QMessageBox.warning(
+                    self, "Một số ảnh chưa được thêm", "\n".join(errors)
+                )
+
+        def failed(message: str) -> None:
+            self._image_import_pending = False
+            self._set_image_edit_locked(self._editing_image is not None)
+            QMessageBox.critical(self, "Không thể thêm ảnh", message)
+
+        self._start_background(
+            lambda: self.image_service.import_images(invoice_id, source_paths),
+            succeeded,
+            failed,
+        )
 
     def _image_selected(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
     ) -> None:
         if current is None:
+            self._selected_image = None
             self.image_viewer.clear()
             return
         image = current.data(Qt.ItemDataRole.UserRole)
         if not isinstance(image, InvoiceImage):
             return
-        self.image_viewer.set_image(
-            self.image_service.absolute_path(image),
+        self._selected_image = image
+        self._show_selected_image(image)
+
+    def _show_selected_image(self, image: InvoiceImage) -> None:
+        try:
+            data = self.image_service.view_bytes(image)
+        except Exception as error:
+            self.image_viewer.clear()
+            self.statusBar().showMessage(f"Không thể đọc ảnh: {error}", 5000)
+            return
+        self.image_viewer.set_image_data(
+            data,
             image.original_name,
             ocr_status=image.ocr_status,
             ocr_confidence=image.ocr_confidence,
         )
+
+    def _begin_image_edit(self) -> None:
+        if self._selected_image is None:
+            return
+        if self._editing_image is not None:
+            return
+        self._editing_image = self._selected_image
+        self._edit_recipe = self.image_service.recipe_for(self._editing_image)
+        self._set_image_edit_locked(True)
+        self.image_viewer.set_edit_mode(True, self._edit_recipe)
+        self.image_viewer.set_edit_busy(False)
+        self._render_image_edit(show_crop=False)
+
+    def _rotate_image_edit(self, degrees: int) -> None:
+        if self._editing_image is None:
+            self._begin_image_edit()
+        if self._editing_image is None:
+            return
+        self._exit_image_compare()
+        self._capture_crop_points()
+        self._edit_recipe = replace(
+            self._edit_recipe,
+            rotation=(self._edit_recipe.rotation + degrees) % 360,
+            crop_points=(),
+        )
+        self.image_viewer.crop_button.blockSignals(True)
+        self.image_viewer.crop_button.setChecked(False)
+        self.image_viewer.crop_button.blockSignals(False)
+        self._render_image_edit(show_crop=False)
+
+    def _toggle_crop_edit(self, enabled: bool) -> None:
+        if self._editing_image is None:
+            self._begin_image_edit()
+        if self._editing_image is None:
+            return
+        self._exit_image_compare()
+        if enabled:
+            points = self._edit_recipe.crop_points
+            base_recipe = replace(self._edit_recipe, crop_points=())
+            self._render_image_edit(recipe=base_recipe, show_crop=False)
+            self.image_viewer.set_crop_points(points)
+        else:
+            self._capture_crop_points()
+            self._render_image_edit(show_crop=False)
+
+    def _detect_document(self) -> None:
+        if self._editing_image is None:
+            self._begin_image_edit()
+        if self._editing_image is None:
+            return
+        self._exit_image_compare()
+        image = self._editing_image
+        rotation = self._edit_recipe.rotation
+        self.image_viewer.set_edit_busy(True)
+        self.statusBar().showMessage("Đang tìm vùng giấy…")
+
+        def succeeded(result: object) -> None:
+            if self._editing_image is None or self._editing_image.id != image.id:
+                return
+            points = tuple(result)  # type: ignore[arg-type]
+            self.image_viewer.set_edit_busy(False)
+            self._edit_recipe = replace(self._edit_recipe, crop_points=points)
+            self._render_image_edit(
+                recipe=replace(self._edit_recipe, crop_points=()), show_crop=False
+            )
+            self.image_viewer.set_crop_points(points)
+            self.statusBar().showMessage("Đã gợi ý bốn góc; hãy kéo lại nếu cần", 4000)
+
+        def failed(message: str) -> None:
+            if self._editing_image is not None and self._editing_image.id == image.id:
+                self.image_viewer.set_edit_busy(False)
+                QMessageBox.warning(self, "Không thể phát hiện vùng giấy", message)
+
+        self._start_background(
+            lambda: self.image_service.detect_document(image, rotation=rotation),
+            succeeded,
+            failed,
+        )
+
+    def _change_image_preset(self, preset: str) -> None:
+        if self._editing_image is None:
+            return
+        self._exit_image_compare()
+        crop_visible = self.image_viewer.crop_button.isChecked()
+        self._capture_crop_points()
+        self._edit_recipe = replace(self._edit_recipe, preset=preset)
+        if crop_visible:
+            points = self._edit_recipe.crop_points
+            self._render_image_edit(
+                recipe=replace(self._edit_recipe, crop_points=()), show_crop=False
+            )
+            self.image_viewer.set_crop_points(points)
+        else:
+            self._render_image_edit(show_crop=False)
+
+    def _compare_original(self, original: bool) -> None:
+        if self._editing_image is None:
+            return
+        if original:
+            self._capture_crop_points()
+            self.image_viewer.view.disable_crop()
+            self._render_image_edit(recipe=ImageEditRecipe(), show_crop=False)
+            return
+        crop_visible = self.image_viewer.crop_button.isChecked()
+        if crop_visible:
+            points = self._edit_recipe.crop_points
+            self._render_image_edit(
+                recipe=replace(self._edit_recipe, crop_points=()), show_crop=False
+            )
+            self.image_viewer.set_crop_points(points)
+        else:
+            self._render_image_edit(show_crop=False)
+
+    def _exit_image_compare(self) -> None:
+        if not self.image_viewer.compare_button.isChecked():
+            return
+        self.image_viewer.compare_button.blockSignals(True)
+        self.image_viewer.compare_button.setChecked(False)
+        self.image_viewer.compare_button.blockSignals(False)
+
+    def _capture_crop_points(self) -> None:
+        points = self.image_viewer.current_crop_points()
+        if points:
+            self._edit_recipe = replace(self._edit_recipe, crop_points=points)
+
+    def _render_image_edit(
+        self,
+        *,
+        recipe: ImageEditRecipe | None = None,
+        show_crop: bool = False,
+    ) -> None:
+        if self._editing_image is None:
+            return
+        image = self._editing_image
+        recipe_snapshot = recipe or self._edit_recipe
+        self._preview_generation += 1
+        generation = self._preview_generation
+
+        def succeeded(result: object) -> None:
+            if (
+                self._editing_image is None
+                or self._editing_image.id != image.id
+                or generation != self._preview_generation
+            ):
+                return
+            pixmap = QPixmap()
+            pixmap.loadFromData(bytes(result))  # type: ignore[arg-type]
+            self.image_viewer.set_preview_pixmap(pixmap)
+            if show_crop:
+                self.image_viewer.set_crop_points(self._edit_recipe.crop_points)
+
+        def failed(message: str) -> None:
+            if (
+                self._editing_image is not None
+                and self._editing_image.id == image.id
+                and generation == self._preview_generation
+            ):
+                QMessageBox.warning(self, "Không thể tạo xem trước", message)
+
+        self._start_background(
+            lambda: self.image_service.preview_bytes(image, recipe_snapshot),
+            succeeded,
+            failed,
+        )
+
+    def _save_image_edit(self) -> bool:
+        if self._editing_image is None or self._image_save_pending:
+            return False
+        self._exit_image_compare()
+        self._capture_crop_points()
+        image = self._editing_image
+        recipe = self._edit_recipe
+        self._image_save_pending = True
+        self._preview_generation += 1
+        self.image_viewer.set_edit_busy(True)
+        self.statusBar().showMessage("Đang lưu ảnh xử lý…")
+
+        def work() -> object:
+            updated = self.image_service.save_edits(
+                image, recipe
+            )
+            if not self.image_service.verify_original(updated):
+                raise RuntimeError("Checksum ảnh gốc đã thay đổi; kết quả không được chấp nhận.")
+            return updated
+
+        def succeeded(result: object) -> None:
+            if self._editing_image is None or self._editing_image.id != image.id:
+                return
+            self._image_save_pending = False
+            updated = result
+            if not isinstance(updated, InvoiceImage):
+                self.image_viewer.set_edit_busy(False)
+                QMessageBox.critical(self, "Không thể lưu ảnh", "Kết quả lưu ảnh không hợp lệ.")
+                return
+            self._finish_image_edit(updated)
+            self.statusBar().showMessage(
+                "Đã lưu ảnh xử lý; ảnh gốc được giữ nguyên", 4000
+            )
+
+        def failed(message: str) -> None:
+            if self._editing_image is not None and self._editing_image.id == image.id:
+                self._image_save_pending = False
+                self.image_viewer.set_edit_busy(False)
+                QMessageBox.critical(self, "Không thể lưu ảnh", message)
+
+        self._start_background(work, succeeded, failed)
+        return True
+
+    def _cancel_image_edit(self) -> None:
+        if self._image_save_pending:
+            return
+        image = self._editing_image
+        if image is not None:
+            self._finish_image_edit(image)
+
+    def _reset_image_edit(self) -> None:
+        if self._editing_image is None or self._image_save_pending:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Khôi phục ảnh gốc",
+            "Bỏ toàn bộ xoay, cắt và preset của ảnh này? Ảnh gốc vẫn được giữ nguyên.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            updated = self.image_service.reset_edits(self._editing_image)
+        except Exception as error:
+            QMessageBox.critical(self, "Không thể khôi phục", str(error))
+            return
+        self._finish_image_edit(updated)
+
+    def _finish_image_edit(self, image: InvoiceImage) -> None:
+        self._preview_generation += 1
+        self._image_save_pending = False
+        self._editing_image = None
+        self._selected_image = image
+        self.image_viewer.set_edit_mode(False)
+        self._set_image_edit_locked(False)
+        self._show_selected_image(image)
+        item = self.image_list.currentItem()
+        if item is not None:
+            item.setData(Qt.ItemDataRole.UserRole, image)
+
+    def _start_background(
+        self,
+        work: Callable[[], object],
+        succeeded: Callable[[object], None],
+        failed: Callable[[str], None],
+    ) -> None:
+        task = BackgroundTask(work, QApplication.instance())
+        self._background_tasks[task.task_id] = task
+        self._background_callbacks[task.task_id] = (succeeded, failed)
+        task.signals.succeeded.connect(self._background_succeeded)
+        task.signals.failed.connect(self._background_failed)
+        task.signals.finished.connect(self._background_finished)
+        self._thread_pool.start(task)
+
+    def _background_succeeded(self, task_id: str, result: object) -> None:
+        callbacks = self._background_callbacks.get(task_id)
+        if callbacks is not None:
+            callbacks[0](result)
+
+    def _background_failed(self, task_id: str, message: str) -> None:
+        callbacks = self._background_callbacks.get(task_id)
+        if callbacks is not None:
+            callbacks[1](message)
+
+    def _background_finished(self, task_id: str) -> None:
+        self._background_callbacks.pop(task_id, None)
+        task = self._background_tasks.pop(task_id, None)
+        if task is not None:
+            task.signals.deleteLater()
+
+    def _set_image_edit_locked(self, locked: bool) -> None:
+        self.invoice_list.setEnabled(not locked)
+        self.image_list.setEnabled(not locked)
+        self.add_image_button.setEnabled(not locked)
+        self.remove_image_button.setEnabled(not locked)
+        self.new_action.setEnabled(not locked)
+        self.open_action.setEnabled(not locked)
+        self.add_image_action.setEnabled(not locked)
+        self.delete_action.setEnabled(not locked)
 
     def _request_ocr(self) -> None:
         item = self.image_list.currentItem()
@@ -546,7 +894,39 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def _can_leave_image_edit(self) -> bool:
+        if self._image_import_pending:
+            self.statusBar().showMessage("Ảnh đang được thêm, vui lòng đợi hoàn tất", 3000)
+            return False
+        if self._image_save_pending:
+            self.statusBar().showMessage("Ảnh đang được lưu, vui lòng đợi hoàn tất", 3000)
+            return False
+        if self._editing_image is None:
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Ảnh đang chỉnh sửa",
+            "Bạn muốn lưu thay đổi ảnh trước khi tiếp tục?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            self._save_image_edit()
+            return False
+        if answer == QMessageBox.StandardButton.Discard:
+            self._cancel_image_edit()
+            return True
+        return False
+
     def _clear_workspace(self) -> None:
+        self._preview_generation += 1
+        self._image_save_pending = False
+        self._image_import_pending = False
+        self._editing_image = None
+        self._selected_image = None
+        self._set_image_edit_locked(False)
         self.current_invoice = None
         self.dirty = False
         self.invoice_info.set_invoice(None)
@@ -575,6 +955,9 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        if self._editing_image is not None or self._image_import_pending:
+            event.ignore()
+            return
         if self.current_invoice is None:
             QMessageBox.information(self, "Chưa có hồ sơ", "Hãy tạo hoặc mở hồ sơ trước khi kéo ảnh vào.")
             return
@@ -588,7 +971,7 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._can_leave_current():
+        if self._can_leave_image_edit() and self._can_leave_current():
             event.accept()
         else:
             event.ignore()

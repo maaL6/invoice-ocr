@@ -94,10 +94,24 @@ class InvoiceRepository:
             ).fetchall()
         return [self._image_from_row(row) for row in rows]
 
-    def add_image(self, invoice_id: str, original_name: str, relative_path: str) -> InvoiceImage:
+    def get_image(self, image_id: str) -> InvoiceImage | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        return self._image_from_row(row) if row else None
+
+    def add_image(
+        self,
+        invoice_id: str,
+        original_name: str,
+        relative_path: str,
+        *,
+        image_id: str | None = None,
+    ) -> InvoiceImage:
         now = utc_now()
         image = InvoiceImage(
-            id=str(uuid4()),
+            id=image_id or str(uuid4()),
             invoice_id=invoice_id,
             original_name=original_name,
             relative_path=relative_path,
@@ -155,6 +169,90 @@ class InvoiceRepository:
                 WHERE id = ?
                 """,
                 (status, confidence, message, image_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        return self._image_from_row(row) if row else None
+
+    def update_image_assets(
+        self,
+        image_id: str,
+        *,
+        thumbnail_relative_path: str,
+        mime_type: str,
+        width: int,
+        height: int,
+        file_size: int,
+        exif_orientation: int,
+        original_checksum: str,
+        processing_status: str = "ready",
+        processing_message: str = "",
+    ) -> InvoiceImage | None:
+        now = utc_now()
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images SET
+                    thumbnail_relative_path=?, mime_type=?, width=?, height=?,
+                    file_size=?, exif_orientation=?, original_checksum=?,
+                    processing_status=?, processing_message=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    thumbnail_relative_path,
+                    mime_type,
+                    width,
+                    height,
+                    file_size,
+                    exif_orientation,
+                    original_checksum,
+                    processing_status,
+                    processing_message,
+                    now,
+                    image_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        return self._image_from_row(row) if row else None
+
+    def update_image_edit(
+        self,
+        image_id: str,
+        *,
+        processed_relative_path: str,
+        rotation: int,
+        crop_points: str,
+        preset: str,
+        processing_status: str = "ready",
+        processing_message: str = "",
+    ) -> InvoiceImage | None:
+        now = utc_now()
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images SET
+                    processed_relative_path=?, rotation=?, crop_points=?, preset=?,
+                    processing_status=?, processing_message=?, edit_version=edit_version + 1,
+                    updated_at=?
+                WHERE id=?
+                """,
+                (
+                    processed_relative_path,
+                    rotation % 360,
+                    crop_points,
+                    preset,
+                    processing_status,
+                    processing_message,
+                    now,
+                    image_id,
+                ),
             )
             if cursor.rowcount != 1:
                 return None

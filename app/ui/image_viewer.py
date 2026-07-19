@@ -2,14 +2,27 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPixmap, QResizeEvent, QWheelEvent
+from PySide6.QtCore import QPointF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QResizeEvent,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
+    QGraphicsEllipseItem,
     QGraphicsPixmapItem,
+    QGraphicsPolygonItem,
     QGraphicsScene,
     QGraphicsTextItem,
     QGraphicsView,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -17,6 +30,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from app.services.image_processing import ImageEditRecipe, PRESET_LABELS
 
 
 OCR_STATUS_LABELS = {
@@ -26,6 +41,84 @@ OCR_STATUS_LABELS = {
     "confirmed": "Đã xác nhận",
     "error": "Lỗi OCR",
 }
+
+
+class CropHandle(QGraphicsEllipseItem):
+    def __init__(self, moved: object) -> None:
+        super().__init__(-7, -7, 14, 14)
+        self._moved = moved
+        self.setBrush(QBrush(QColor("#ffffff")))
+        self.setPen(QPen(QColor("#ff8a00"), 2))
+        self.setZValue(11)
+        self.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIsMovable, True)
+        self.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+        self.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+
+    def itemChange(self, change: QGraphicsEllipseItem.GraphicsItemChange, value: object) -> object:
+        if change == QGraphicsEllipseItem.GraphicsItemChange.ItemPositionChange:
+            scene = self.scene()
+            if scene is not None and isinstance(value, QPointF):
+                bounds = scene.sceneRect()
+                return QPointF(
+                    min(bounds.right(), max(bounds.left(), value.x())),
+                    min(bounds.bottom(), max(bounds.top(), value.y())),
+                )
+        result = super().itemChange(change, value)
+        if change == QGraphicsEllipseItem.GraphicsItemChange.ItemPositionHasChanged:
+            self._moved()  # type: ignore[operator]
+        return result
+
+
+class CropOverlay:
+    def __init__(self, scene: QGraphicsScene) -> None:
+        self.scene = scene
+        self.polygon = QGraphicsPolygonItem()
+        pen = QPen(QColor("#ff8a00"), 2)
+        pen.setCosmetic(True)
+        self.polygon.setPen(pen)
+        self.polygon.setBrush(QBrush(QColor(255, 138, 0, 28)))
+        self.polygon.setZValue(10)
+        self.scene.addItem(self.polygon)
+        self.handles = [CropHandle(self.update_polygon) for _ in range(4)]
+        for handle in self.handles:
+            self.scene.addItem(handle)
+        self.set_visible(False)
+
+    def set_points(
+        self,
+        points: tuple[tuple[float, float], ...],
+        bounds: object,
+    ) -> None:
+        if len(points) != 4:
+            points = ((0.03, 0.03), (0.97, 0.03), (0.97, 0.97), (0.03, 0.97))
+        for handle, (x, y) in zip(self.handles, points, strict=True):
+            handle.setPos(
+                bounds.left() + x * bounds.width(),  # type: ignore[attr-defined]
+                bounds.top() + y * bounds.height(),  # type: ignore[attr-defined]
+            )
+        self.update_polygon()
+
+    def normalized_points(self, bounds: object) -> tuple[tuple[float, float], ...]:
+        if bounds.width() <= 0 or bounds.height() <= 0:  # type: ignore[attr-defined]
+            return ()
+        return tuple(
+            (
+                (handle.pos().x() - bounds.left()) / bounds.width(),  # type: ignore[attr-defined]
+                (handle.pos().y() - bounds.top()) / bounds.height(),  # type: ignore[attr-defined]
+            )
+            for handle in self.handles
+        )
+
+    def update_polygon(self) -> None:
+        if not self.handles:
+            return
+        self.polygon.setPolygon(QPolygonF([handle.pos() for handle in self.handles]))
+
+    def set_visible(self, visible: bool) -> None:
+        self.polygon.setVisible(visible)
+        for handle in self.handles:
+            handle.setVisible(visible)
 
 
 class ImageGraphicsView(QGraphicsView):
@@ -42,6 +135,7 @@ class ImageGraphicsView(QGraphicsView):
         self._message_item = QGraphicsTextItem("Chưa có ảnh")
         self._message_item.setDefaultTextColor(QColor("#b9c4cd"))
         self._scene.addItem(self._message_item)
+        self._crop_overlay = CropOverlay(self._scene)
         self._fit_mode = True
         self._rotation = 0
 
@@ -57,15 +151,20 @@ class ImageGraphicsView(QGraphicsView):
         return not self._pixmap_item.pixmap().isNull()
 
     def set_pixmap(self, pixmap: QPixmap) -> None:
+        crop_visible = self._crop_overlay.polygon.isVisible()
+        crop_points = self.crop_points() if crop_visible and self.has_image() else ()
         self._pixmap_item.setPixmap(pixmap)
         self._pixmap_item.setTransformOriginPoint(self._pixmap_item.boundingRect().center())
         self._pixmap_item.setRotation(0)
         self._rotation = 0
         self._message_item.setVisible(False)
         self._scene.setSceneRect(self._pixmap_item.sceneBoundingRect())
+        if crop_visible:
+            self.enable_crop(crop_points)
         self.fit_image()
 
     def clear_image(self, message: str = "Chưa có ảnh") -> None:
+        self.disable_crop()
         self._pixmap_item.setPixmap(QPixmap())
         self._rotation = 0
         self._show_message(message)
@@ -110,6 +209,20 @@ class ImageGraphicsView(QGraphicsView):
         else:
             self.centerOn(self._pixmap_item)
 
+    def enable_crop(self, points: tuple[tuple[float, float], ...] = ()) -> None:
+        if not self.has_image():
+            return
+        self._crop_overlay.set_points(points, self._pixmap_item.sceneBoundingRect())
+        self._crop_overlay.set_visible(True)
+
+    def disable_crop(self) -> None:
+        self._crop_overlay.set_visible(False)
+
+    def crop_points(self) -> tuple[tuple[float, float], ...]:
+        if not self._crop_overlay.polygon.isVisible() or not self.has_image():
+            return ()
+        return self._crop_overlay.normalized_points(self._pixmap_item.sceneBoundingRect())
+
     def zoom_percent(self) -> int:
         return max(1, round(self.transform().m11() * 100))
 
@@ -139,6 +252,15 @@ class ImageGraphicsView(QGraphicsView):
 
 class ImageViewer(QFrame):
     ocr_requested = Signal()
+    edit_requested = Signal()
+    rotation_requested = Signal(int)
+    crop_toggled = Signal(bool)
+    detect_requested = Signal()
+    preset_changed = Signal(str)
+    compare_toggled = Signal(bool)
+    save_edit_requested = Signal()
+    cancel_edit_requested = Signal()
+    reset_edit_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -177,6 +299,48 @@ class ImageViewer(QFrame):
         view_tools.addStretch(1)
         view_tools.addWidget(self.zoom_label)
 
+        self.edit_button = QPushButton("Chỉnh ảnh")
+        self.edit_button.setObjectName("subtleButton")
+        self.edit_button.clicked.connect(self.edit_requested.emit)
+        self.crop_button = QPushButton("Chỉnh bốn góc")
+        self.crop_button.setCheckable(True)
+        self.crop_button.toggled.connect(self.crop_toggled.emit)
+        self.detect_button = QPushButton("Tự phát hiện")
+        self.detect_button.setObjectName("subtleButton")
+        self.detect_button.clicked.connect(self.detect_requested.emit)
+        self.preset_combo = QComboBox()
+        for value, label in PRESET_LABELS.items():
+            self.preset_combo.addItem(label, value)
+        self.preset_combo.currentIndexChanged.connect(
+            lambda: self.preset_changed.emit(str(self.preset_combo.currentData()))
+        )
+        self.compare_button = QPushButton("So sánh ảnh gốc")
+        self.compare_button.setCheckable(True)
+        self.compare_button.toggled.connect(self.compare_toggled.emit)
+        self.save_edit_button = QPushButton("Lưu thay đổi")
+        self.save_edit_button.clicked.connect(self.save_edit_requested.emit)
+        self.cancel_edit_button = QPushButton("Hủy")
+        self.cancel_edit_button.setObjectName("subtleButton")
+        self.cancel_edit_button.clicked.connect(self.cancel_edit_requested.emit)
+        self.reset_edit_button = QPushButton("Về ảnh gốc")
+        self.reset_edit_button.setObjectName("subtleButton")
+        self.reset_edit_button.clicked.connect(self.reset_edit_requested.emit)
+
+        self.edit_tools = QWidget()
+        edit_layout = QGridLayout(self.edit_tools)
+        edit_layout.setContentsMargins(0, 0, 0, 0)
+        edit_layout.setHorizontalSpacing(8)
+        edit_layout.setVerticalSpacing(6)
+        edit_layout.addWidget(self.crop_button, 0, 0)
+        edit_layout.addWidget(self.detect_button, 0, 1)
+        edit_layout.addWidget(self.compare_button, 0, 2)
+        edit_layout.addWidget(QLabel("Chế độ xử lý:"), 1, 0)
+        edit_layout.addWidget(self.preset_combo, 1, 1, 1, 2)
+        edit_layout.addWidget(self.reset_edit_button, 2, 0)
+        edit_layout.addWidget(self.cancel_edit_button, 2, 1)
+        edit_layout.addWidget(self.save_edit_button, 2, 2)
+        edit_layout.setColumnStretch(2, 1)
+
         self.ocr_status = QLabel(OCR_STATUS_LABELS["pending"])
         self.ocr_status.setObjectName("ocrStatus")
         self.ocr_button = QPushButton("Nhận dạng OCR")
@@ -196,10 +360,18 @@ class ImageViewer(QFrame):
         layout.addWidget(self.title)
         layout.addWidget(self.caption)
         layout.addLayout(view_tools)
+        layout.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.edit_tools)
         layout.addLayout(ocr_tools)
         layout.addSpacing(4)
         layout.addWidget(self.view, 1)
         self._set_tools_enabled(False)
+        self.set_edit_mode(False)
+
+        self.rotate_left_button.clicked.disconnect()
+        self.rotate_right_button.clicked.disconnect()
+        self.rotate_left_button.clicked.connect(lambda: self.rotation_requested.emit(-90))
+        self.rotate_right_button.clicked.connect(lambda: self.rotation_requested.emit(90))
 
     @staticmethod
     def _tool_button(text: str, tooltip: str, callback: object) -> QToolButton:
@@ -235,6 +407,73 @@ class ImageViewer(QFrame):
         self._set_tools_enabled(True)
         return True
 
+    def set_image_data(
+        self,
+        data: bytes,
+        display_name: str,
+        *,
+        ocr_status: str = "pending",
+        ocr_confidence: float | None = None,
+    ) -> bool:
+        pixmap = QPixmap()
+        pixmap.loadFromData(data)
+        self._display_name = display_name
+        self.caption.setText(display_name)
+        if pixmap.isNull():
+            self.view.clear_image("Không thể đọc ảnh")
+            self._set_tools_enabled(False)
+            return False
+        self._pixmap = pixmap
+        self.view.set_pixmap(pixmap)
+        self.set_ocr_status(ocr_status, ocr_confidence)
+        self._set_tools_enabled(True)
+        return True
+
+    def set_preview_pixmap(self, pixmap: QPixmap) -> None:
+        if pixmap.isNull():
+            return
+        self._pixmap = pixmap
+        self.view.set_pixmap(pixmap)
+
+    def set_edit_mode(self, editing: bool, recipe: ImageEditRecipe | None = None) -> None:
+        self.edit_tools.setVisible(editing)
+        self.edit_button.setVisible(not editing)
+        self.crop_button.blockSignals(True)
+        self.crop_button.setChecked(False)
+        self.crop_button.blockSignals(False)
+        self.compare_button.blockSignals(True)
+        self.compare_button.setChecked(False)
+        self.compare_button.blockSignals(False)
+        self.view.disable_crop()
+        if recipe is not None:
+            index = self.preset_combo.findData(recipe.preset)
+            self.preset_combo.blockSignals(True)
+            self.preset_combo.setCurrentIndex(max(0, index))
+            self.preset_combo.blockSignals(False)
+
+    def set_edit_busy(self, busy: bool) -> None:
+        for widget in (
+            self.crop_button,
+            self.detect_button,
+            self.preset_combo,
+            self.compare_button,
+            self.reset_edit_button,
+            self.cancel_edit_button,
+            self.save_edit_button,
+            self.rotate_left_button,
+            self.rotate_right_button,
+        ):
+            widget.setEnabled(not busy)
+
+    def set_crop_points(self, points: tuple[tuple[float, float], ...]) -> None:
+        self.crop_button.blockSignals(True)
+        self.crop_button.setChecked(True)
+        self.crop_button.blockSignals(False)
+        self.view.enable_crop(points)
+
+    def current_crop_points(self) -> tuple[tuple[float, float], ...]:
+        return self.view.crop_points()
+
     def set_ocr_status(
         self, status: str, confidence: float | None = None
     ) -> None:
@@ -247,6 +486,7 @@ class ImageViewer(QFrame):
         self.ocr_status.style().polish(self.ocr_status)
 
     def clear(self) -> None:
+        self.set_edit_mode(False)
         self._pixmap = QPixmap()
         self._display_name = ""
         self.view.clear_image("Chưa có ảnh")
@@ -265,6 +505,7 @@ class ImageViewer(QFrame):
             self.actual_size_button,
             self.rotate_left_button,
             self.rotate_right_button,
+            self.edit_button,
             self.ocr_button,
         ):
             widget.setEnabled(enabled)

@@ -161,6 +161,26 @@ MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE invoice_items ADD COLUMN product_id TEXT REFERENCES products(id);
     CREATE INDEX idx_invoice_items_product ON invoice_items(product_id);
     """,
+    """
+    ALTER TABLE invoice_images ADD COLUMN thumbnail_relative_path TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images ADD COLUMN processed_relative_path TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images ADD COLUMN mime_type TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images ADD COLUMN width INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE invoice_images ADD COLUMN height INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE invoice_images ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE invoice_images ADD COLUMN exif_orientation INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE invoice_images ADD COLUMN rotation INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE invoice_images ADD COLUMN crop_points TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images ADD COLUMN preset TEXT NOT NULL DEFAULT 'original';
+    ALTER TABLE invoice_images ADD COLUMN processing_status TEXT NOT NULL DEFAULT 'ready';
+    ALTER TABLE invoice_images ADD COLUMN processing_message TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images ADD COLUMN original_checksum TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images ADD COLUMN edit_version INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE invoice_images ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+
+    CREATE INDEX idx_invoice_images_processing_status
+        ON invoice_images(processing_status, display_order);
+    """,
 )
 
 

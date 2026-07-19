@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,10 +45,20 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertTrue(image.save(str(self.source_image)))
 
     def tearDown(self) -> None:
+        self._wait_for_background()
         self.window.dirty = False
         self.window.close()
         self.window.deleteLater()
         self.temp_dir.cleanup()
+
+    def _wait_for_background(self) -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if not self.window._background_tasks:
+                return
+            time.sleep(0.01)
+        self.fail("Tác vụ nền không hoàn tất trong thời gian kiểm thử.")
 
     def test_adding_image_does_not_discard_unsaved_form_values(self) -> None:
         self.window._create_invoice()
@@ -61,6 +72,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         model.setData(unit_price, "2500")
 
         self.window._import_images([self.source_image])
+        self._wait_for_background()
 
         self.assertEqual("Bu lông M8", model.data(description))
         amount = model.index(0, model.column_for_key("amount"))
@@ -170,7 +182,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
     def test_image_tools_and_ocr_status_are_ready(self) -> None:
         self.window._create_invoice()
         self.window._import_images([self.source_image])
-        self.app.processEvents()
+        self._wait_for_background()
         viewer = self.window.image_viewer
 
         self.assertIn("Chưa nhận dạng", self.window.image_list.currentItem().text())
@@ -181,6 +193,69 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual(120, viewer.view.zoom_percent())
         viewer.view.rotate_image(90)
         self.assertEqual(90, viewer.view._rotation)
+
+    def test_image_edit_flow_persists_rotation_crop_and_preset(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        original_image = self.window._selected_image
+        self.assertIsNotNone(original_image)
+        assert original_image is not None
+
+        self.window._begin_image_edit()
+        self.app.processEvents()
+        self.assertIs(original_image, self.window._editing_image)
+        self.assertTrue(self.window.image_viewer.edit_tools.isVisibleTo(self.window))
+        self.assertFalse(self.window.image_list.isEnabled())
+
+        self.window._rotate_image_edit(90)
+        self.window._toggle_crop_edit(True)
+        points = ((0.1, 0.08), (0.9, 0.12), (0.88, 0.9), (0.12, 0.86))
+        self.window.image_viewer.set_crop_points(points)
+        self.window._change_image_preset("auto")
+        self.app.processEvents()
+
+        self.assertEqual(4, len(self.window.image_viewer.current_crop_points()))
+        self.window.image_viewer.compare_button.setChecked(True)
+        self.app.processEvents()
+        self.assertEqual((), self.window.image_viewer.current_crop_points())
+        self.window.image_viewer.compare_button.setChecked(False)
+        self.app.processEvents()
+        self.assertEqual(4, len(self.window.image_viewer.current_crop_points()))
+        self.assertTrue(self.window._save_image_edit())
+        self._wait_for_background()
+        self.assertIsNone(self.window._editing_image)
+
+        saved = self.window.repository.get_image(original_image.id)
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertEqual(90, saved.rotation)
+        self.assertEqual("auto", saved.preset)
+        self.assertEqual(4, len(self.window.image_service.recipe_for(saved).crop_points))
+        self.assertTrue(self.window.image_service.display_path(saved).is_file())
+        self.assertTrue(self.window.image_service.verify_original(saved))
+        self.assertIsNone(self.window._editing_image)
+        self.assertTrue(self.window.image_list.isEnabled())
+
+    def test_cancel_image_edit_does_not_persist_preview_changes(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        original_image = self.window._selected_image
+        self.assertIsNotNone(original_image)
+        assert original_image is not None
+
+        self.window._begin_image_edit()
+        self.window._rotate_image_edit(90)
+        self.window._change_image_preset("black_white")
+        self.window._cancel_image_edit()
+
+        stored = self.window.repository.get_image(original_image.id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertEqual(0, stored.rotation)
+        self.assertEqual("original", stored.preset)
+        self.assertEqual("", stored.processed_relative_path)
 
     def test_tab_moves_to_next_editable_cell(self) -> None:
         self.window._create_invoice()

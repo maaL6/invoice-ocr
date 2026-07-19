@@ -45,6 +45,21 @@ class InvoiceImage:
     ocr_status: str = "pending"
     ocr_confidence: float | None = None
     ocr_message: str = ""
+    thumbnail_relative_path: str = ""
+    processed_relative_path: str = ""
+    mime_type: str = ""
+    width: int = 0
+    height: int = 0
+    file_size: int = 0
+    exif_orientation: int = 1
+    rotation: int = 0
+    crop_points: str = ""
+    preset: str = "original"
+    processing_status: str = "ready"
+    processing_message: str = ""
+    original_checksum: str = ""
+    edit_version: int = 0
+    updated_at: str = ""
 
 
 @dataclass(slots=True)

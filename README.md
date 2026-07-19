@@ -1,6 +1,6 @@
 # Ứng dụng quản lý hóa đơn
 
-Khung ứng dụng desktop của Giai đoạn 1 trong `KE_HOACH_TRIEN_KHAI_APP.md`.
+Ứng dụng desktop quản lý, nhập liệu và chuẩn bị ảnh chứng từ cho OCR.
 
 ## Chạy ứng dụng
 
@@ -23,6 +23,13 @@ $env:INVOICE_APP_DATA_DIR = "$PWD\.local-data"
 - Sao chép ảnh vào vùng dữ liệu riêng, không sửa file gốc.
 - Hiển thị thumbnail và xem ảnh cạnh bảng phiếu xuất kho.
 - Khung ảnh hỗ trợ zoom bằng con lăn, kéo để di chuyển, fit, xem 1:1 và xoay 90°.
+- Đọc đúng chiều ảnh theo EXIF; hỗ trợ JPEG, PNG, BMP, TIFF và HEIC/HEIF.
+- Tạo thumbnail riêng khi nhập ảnh để danh sách tải nhanh; file gốc được giữ nguyên và kiểm tra bằng checksum.
+- Chế độ chỉnh ảnh cho phép tự phát hiện tờ giấy, kéo bốn góc, cắt phối cảnh, xoay và xem trước.
+- Các preset gồm: gốc, tự động, thiếu sáng, chữ mờ, khử bóng và trắng đen.
+- Có thể so sánh ảnh gốc, hủy bản xem trước, lưu thành bản xử lý riêng hoặc khôi phục về ảnh gốc.
+- Tạo xem trước, phát hiện vùng giấy và lưu ảnh chạy nền để không làm đứng giao diện.
+- Khi đã lưu chỉnh sửa, đường dẫn đầu vào OCR tự dùng bản xử lý; nếu khôi phục thì quay lại file gốc.
 - Mỗi ảnh có trạng thái OCR; giao diện có nút yêu cầu nhận dạng để tích hợp bộ xử lý sau.
 - Nhập thông tin chung của hóa đơn trong khối có thể thu gọn phía trên bảng.
 - Ẩn/hiện thanh bên bằng nút trên giao diện hoặc `Ctrl+B` để tăng không gian nhập liệu.
