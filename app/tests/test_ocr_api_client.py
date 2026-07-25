@@ -56,6 +56,10 @@ class OcrApiClientTest(unittest.TestCase):
         body = json.loads(bytes(request.data).decode("utf-8"))
 
         self.assertEqual("secret", request.get_header("X-api-key"))
+        self.assertEqual(
+            "InvoiceOCR-ApiLab/1.0",
+            request.get_header("User-agent"),
+        )
         self.assertEqual("aW1hZ2UtYnl0ZXM=", body["image_data"])
         self.assertEqual("return rows", body["instruction"])
         self.assertEqual("vi", body["language"])
@@ -251,6 +255,10 @@ class OcrApiClientTest(unittest.TestCase):
         )
         self.assertEqual("https://example.test/v1/models", result.endpoint)
         self.assertEqual("Bearer secret", request.get_header("Authorization"))
+        self.assertEqual(
+            "InvoiceOCR-ApiLab/1.0",
+            request.get_header("User-agent"),
+        )
 
     def test_multipart_request_contains_the_processed_image(self) -> None:
         profile = ApiProfile(
