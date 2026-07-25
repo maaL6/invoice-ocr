@@ -27,6 +27,17 @@ PRESET_LABELS = {
     "black_white": "Trắng đen",
 }
 
+SUPPORTED_IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class ImageMetadata:
@@ -111,6 +122,33 @@ class ImageProcessor:
         rendered = self.apply_recipe(image, recipe)
         output = io.BytesIO()
         rendered.save(output, "PNG", optimize=True)
+        return output.getvalue()
+
+    def render_bytes(
+        self,
+        source: Path | str,
+        recipe: ImageEditRecipe,
+        *,
+        image_format: str = "JPEG",
+        quality: int = 94,
+    ) -> bytes:
+        """Render the current edit recipe at the source image's full resolution."""
+        image = self._open_normalized(source)
+        rendered = self.apply_recipe(image, recipe)
+        output = io.BytesIO()
+        normalized_format = image_format.upper()
+        if normalized_format == "JPEG":
+            rendered.save(
+                output,
+                "JPEG",
+                quality=max(1, min(100, quality)),
+                optimize=True,
+                subsampling=0,
+            )
+        elif normalized_format == "PNG":
+            rendered.save(output, "PNG", optimize=True)
+        else:
+            raise ValueError(f"Định dạng ảnh đầu ra chưa được hỗ trợ: {image_format}")
         return output.getvalue()
 
     def render(

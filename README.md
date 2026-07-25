@@ -15,6 +15,31 @@ $env:INVOICE_APP_DATA_DIR = "$PWD\.local-data"
 .\.venv\Scripts\python.exe -m app.main
 ```
 
+## Chạy OCR API Lab
+
+OCR API Lab là ứng dụng riêng để chỉnh ảnh và thử nghiệm endpoint OCR cho bảng
+vật tư của phiếu xuất kho. Ứng dụng không mở cơ sở dữ liệu hóa đơn và không sửa
+file ảnh gốc.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.ocr_lab.main
+```
+
+Có thể mở sẵn một hoặc nhiều ảnh từ lệnh khởi chạy:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.ocr_lab.main .\sample\1.png
+```
+
+Lab hỗ trợ OpenAI-compatible Vision, Google AI Gemini Interactions API,
+`multipart/form-data` và JSON chứa ảnh Base64. Preset Google AI tự dùng endpoint
+`/v1beta/interactions`, xác thực bằng `x-goog-api-key`, lấy danh sách model từ
+`/v1beta/models` và yêu cầu structured JSON theo schema của bảng. Kết quả được
+chuẩn hóa về schema `invoice-table/1.0` với các trường:
+`line_number`, `description`, `product_code`, `unit`, `requested_quantity`,
+`actual_quantity`, `unit_price` và `amount`. API key chỉ được giữ trong phiên
+hiện tại và không được lưu cùng profile.
+
 ## Chức năng đã có
 
 - Tạo, mở, sửa, lưu và xóa hồ sơ.

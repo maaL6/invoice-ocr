@@ -97,6 +97,18 @@ class ImageProcessingTest(unittest.TestCase):
                 ),
             )
 
+    def test_full_resolution_render_bytes_apply_the_recipe(self) -> None:
+        data = self.processor.render_bytes(
+            self.source,
+            ImageEditRecipe(rotation=90, preset="black_white"),
+        )
+
+        with Image.open(BytesIO(data)) as rendered:
+            rendered.load()
+            self.assertEqual((360, 500), rendered.size)
+            self.assertEqual("RGB", rendered.mode)
+            self.assertEqual("JPEG", rendered.format)
+
 
 if __name__ == "__main__":
     unittest.main()

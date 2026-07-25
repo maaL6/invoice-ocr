@@ -211,6 +211,38 @@ QLabel#ocrStatus[state="error"] {
     color: #8b2525;
 }
 
+QLabel#requestStatus {
+    background: #edf2f6;
+    color: #405166;
+    border: 1px solid #d7e0e8;
+    border-radius: 6px;
+    padding: 9px 10px;
+}
+
+QLabel#requestStatus[state="processing"] {
+    background: #fff4d6;
+    color: #6f4d00;
+    border-color: #edcf80;
+}
+
+QLabel#requestStatus[state="success"] {
+    background: #e5f5ea;
+    color: #17643a;
+    border-color: #b8dfc5;
+}
+
+QLabel#requestStatus[state="warning"] {
+    background: #fff0dc;
+    color: #7a3f00;
+    border-color: #efc48e;
+}
+
+QLabel#requestStatus[state="error"] {
+    background: #fde2e2;
+    color: #8b2525;
+    border-color: #e8b8b8;
+}
+
 QPushButton#ocrButton {
     padding: 6px 10px;
 }

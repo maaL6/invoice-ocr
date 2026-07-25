@@ -6,12 +6,11 @@ from uuid import uuid4
 
 from app.database.repositories import InvoiceRepository
 from app.domain.invoice import InvoiceImage
-from app.services.image_processing import ImageEditRecipe, ImageProcessor
-
-
-SUPPORTED_IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".heic", ".heif"
-}
+from app.services.image_processing import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    ImageEditRecipe,
+    ImageProcessor,
+)
 
 
 class ImageService:

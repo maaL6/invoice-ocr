@@ -262,15 +262,23 @@ class ImageViewer(QFrame):
     cancel_edit_requested = Signal()
     reset_edit_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        title: str = "Ảnh chứng từ",
+        empty_caption: str = "Chọn ảnh ở danh sách bên trái để xem",
+        show_ocr_controls: bool = True,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("imagePanel")
         self._pixmap = QPixmap()
         self._display_name = ""
+        self._empty_caption = empty_caption
 
-        self.title = QLabel("Ảnh chứng từ")
+        self.title = QLabel(title)
         self.title.setObjectName("panelTitle")
-        self.caption = QLabel("Chọn ảnh ở danh sách bên trái để xem")
+        self.caption = QLabel(empty_caption)
         self.caption.setObjectName("mutedText")
 
         self.view = ImageGraphicsView()
@@ -348,12 +356,14 @@ class ImageViewer(QFrame):
         self.ocr_button.setToolTip("Điểm nối giao diện cho mô-đun OCR sẽ tích hợp sau")
         self.ocr_button.clicked.connect(self.ocr_requested.emit)
 
-        ocr_tools = QHBoxLayout()
+        self.ocr_tools = QWidget()
+        ocr_tools = QHBoxLayout(self.ocr_tools)
         ocr_tools.setContentsMargins(0, 0, 0, 0)
         ocr_tools.addWidget(QLabel("Trạng thái:"))
         ocr_tools.addWidget(self.ocr_status)
         ocr_tools.addStretch(1)
         ocr_tools.addWidget(self.ocr_button)
+        self.ocr_tools.setVisible(show_ocr_controls)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 16, 14, 14)
@@ -362,7 +372,7 @@ class ImageViewer(QFrame):
         layout.addLayout(view_tools)
         layout.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.edit_tools)
-        layout.addLayout(ocr_tools)
+        layout.addWidget(self.ocr_tools)
         layout.addSpacing(4)
         layout.addWidget(self.view, 1)
         self._set_tools_enabled(False)
@@ -490,7 +500,7 @@ class ImageViewer(QFrame):
         self._pixmap = QPixmap()
         self._display_name = ""
         self.view.clear_image("Chưa có ảnh")
-        self.caption.setText("Chọn ảnh ở danh sách bên trái để xem")
+        self.caption.setText(self._empty_caption)
         self.set_ocr_status("pending")
         self._set_tools_enabled(False)
 
