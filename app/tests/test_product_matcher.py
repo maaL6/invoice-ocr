@@ -4,7 +4,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import app.services.product_matcher as product_matcher_module
 from app.database.connection import Database
 from app.database.product_repository import ProductRepository
 from app.domain.product import ProductImportRow
@@ -98,6 +100,38 @@ class ProductMatcherTest(unittest.TestCase):
         self.assertEqual("EXACT_ALIAS", next_time.match_type)
         self.assertEqual(100, next_time.score)
         self.assertEqual(target.id, next_time.product.id)  # type: ignore[union-attr]
+
+    def test_reload_cache_mid_match_keeps_a_consistent_snapshot(self) -> None:
+        """learn()/reload_cache() ở luồng UI giữa lượt khớp không được xé cache.
+
+        Giả lập đúng kịch bản race: worker vừa gọi process.extract trên danh
+        sách alias cũ thì luồng UI reload cache với danh mục đã co lại. Nếu
+        match_item đọc lại thuộc tính thay vì dùng snapshot đã chụp, chỉ số
+        ứng viên cũ tra vào danh sách mới sẽ lệch sản phẩm hoặc IndexError.
+        """
+        original_extract = product_matcher_module.process.extract
+        original_catalog = self.repository.list_matching_catalog
+
+        def hostile_extract(*args: object, **kwargs: object) -> object:
+            results = original_extract(*args, **kwargs)
+            # Danh mục co về rỗng rồi reload NGAY sau bước trích ứng viên.
+            self.repository.list_matching_catalog = lambda: []  # type: ignore[method-assign]
+            self.matcher.reload_cache()
+            return results
+
+        try:
+            with mock.patch.object(
+                product_matcher_module.process, "extract", hostile_extract
+            ):
+                result = self.matcher.match_item("bot ky pentel", unit_price="48000")
+        finally:
+            self.repository.list_matching_catalog = original_catalog  # type: ignore[method-assign]
+
+        # Lượt khớp phải trọn vẹn trên snapshot cũ: không IndexError, đúng hàng.
+        self.assertEqual(MATCH_OK, result.status)
+        self.assertEqual("Bút ký Pentel", result.product.name)  # type: ignore[union-attr]
+        # Sau reload, các lượt khớp mới thấy danh mục rỗng như kỳ vọng.
+        self.assertEqual(0, self.matcher.product_count)
 
     def test_cached_matching_stays_fast_for_a_small_business_catalog(self) -> None:
         started = time.perf_counter()

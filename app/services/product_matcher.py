@@ -70,6 +70,23 @@ class _CatalogChoice:
     source: str
 
 
+@dataclass(frozen=True, slots=True)
+class _CatalogCache:
+    """Snapshot bất biến của danh mục, thay nguyên khối trong một phép gán.
+
+    learn()/reload_cache() chạy ở luồng UI trong khi match_rows() có thể đang
+    chạy ở worker nền trên cùng instance. Nếu giữ choices/choice_texts/
+    exact_aliases thành ba thuộc tính rời, worker có thể lấy chỉ số từ danh
+    sách CŨ rồi tra vào danh sách MỚI (lệch ánh xạ ứng viên, hoặc IndexError
+    khi danh sách mới ngắn hơn). Gom vào một object bất biến và chỉ gán lại
+    tham chiếu duy nhất thì mỗi lượt khớp luôn thấy một danh mục nhất quán.
+    """
+
+    choices: tuple[_CatalogChoice, ...]
+    choice_texts: tuple[str, ...]
+    exact_aliases: dict[str, tuple[_CatalogChoice, ...]]
+
+
 class ProductMatcher:
     """Engine khớp sản phẩm có cache RAM và vòng tự học bằng alias SQLite."""
 
@@ -85,27 +102,30 @@ class ProductMatcher:
         self.repository = repository
         self.ok_threshold = ok_threshold
         self.warning_threshold = warning_threshold
-        self._choices: list[_CatalogChoice] = []
-        self._choice_texts: list[str] = []
-        self._exact_aliases: dict[str, list[_CatalogChoice]] = {}
+        self._cache = _CatalogCache((), (), {})
         self.reload_cache()
 
     @property
     def product_count(self) -> int:
-        return len({choice.product.id for choice in self._choices})
+        return len({choice.product.id for choice in self._cache.choices})
 
     def reload_cache(self) -> None:
-        self._choices = [
+        choices = tuple(
             _CatalogChoice(product, alias_text, normalized_alias, source)
             for product, alias_text, normalized_alias, source
             in self.repository.list_matching_catalog()
             if normalized_alias
-        ]
-        self._choice_texts = [choice.normalized_alias for choice in self._choices]
+        )
         exact: dict[str, list[_CatalogChoice]] = {}
-        for choice in self._choices:
+        for choice in choices:
             exact.setdefault(choice.normalized_alias, []).append(choice)
-        self._exact_aliases = exact
+        # Gán MỘT tham chiếu sau khi dựng xong toàn bộ: worker nền đang khớp
+        # giữa chừng vẫn dùng snapshot cũ trọn vẹn thay vì bộ ba lệch phiên bản.
+        self._cache = _CatalogCache(
+            choices,
+            tuple(choice.normalized_alias for choice in choices),
+            {alias: tuple(items) for alias, items in exact.items()},
+        )
 
     def learn(self, raw_text: str, product_id: str) -> ProductMatchResult:
         self.repository.add_alias(
@@ -137,15 +157,19 @@ class ProductMatcher:
         specification: str = "",
         limit: int = 5,
     ) -> ProductMatchResult:
+        # Chụp cache MỘT lần cho trọn lượt khớp: learn()/reload_cache() ở
+        # luồng UI chỉ gán tham chiếu _cache mới nên không xé lẻ dữ liệu
+        # mà worker nền đang đọc.
+        cache = self._cache
         normalized = normalize_product_text(raw_text)
         if not normalized:
             return ProductMatchResult(raw_text, normalized, MATCH_UNKNOWN, "EMPTY", 0.0)
-        if not self._choices:
+        if not cache.choices:
             return ProductMatchResult(
                 raw_text, normalized, MATCH_UNKNOWN, "NO_MASTER_DATA", 0.0
             )
 
-        exact_choices = self._exact_aliases.get(normalized, [])
+        exact_choices = cache.exact_aliases.get(normalized, ())
         if exact_choices:
             ranked = self._rank_choices(
                 normalized,
@@ -190,21 +214,21 @@ class ProductMatcher:
                 alternatives,
             )
 
-        extraction_limit = min(len(self._choice_texts), max(24, limit * 6))
+        extraction_limit = min(len(cache.choice_texts), max(24, limit * 6))
         candidate_indexes: set[int] = set()
         for scorer in (fuzz.WRatio, fuzz.token_sort_ratio):
             candidate_indexes.update(
                 index
                 for _text, _score, index in process.extract(
                     normalized,
-                    self._choice_texts,
+                    cache.choice_texts,
                     scorer=scorer,
                     processor=None,
                     limit=extraction_limit,
                     score_cutoff=max(15.0, self.warning_threshold * 0.45),
                 )
             )
-        candidate_choices = [self._choices[index] for index in candidate_indexes]
+        candidate_choices = [cache.choices[index] for index in candidate_indexes]
         precomputed_scores = {
             id(choice): self._name_similarity(normalized, choice.normalized_alias)
             for choice in candidate_choices

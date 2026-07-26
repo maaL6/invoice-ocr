@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QCloseEvent,
@@ -147,6 +147,10 @@ class BatchExportPreparation:
 
 
 class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow):
+    # Phát sau khi nhập bảng giá Excel thành công: cửa sổ chính dùng chung
+    # ProductRepository phải nạp lại cache ProductMatcher của nó.
+    catalog_changed = Signal()
+
     _DETECT_BUSY_MESSAGE = "Đang tìm vùng bảng/tờ giấy…"
     _DETECT_DONE_MESSAGE = "Đã gợi ý bốn góc; hãy kéo sát vùng bảng cần OCR"
     _DETECT_DONE_TIMEOUT = 5000
@@ -989,6 +993,7 @@ class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindo
         except Exception as error:
             QMessageBox.critical(self, "Không thể nhập danh mục", str(error))
             return
+        self.catalog_changed.emit()
         self._refresh_catalog_status()
         self._run_product_matching()
         QMessageBox.information(

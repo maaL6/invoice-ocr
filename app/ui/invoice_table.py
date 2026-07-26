@@ -286,6 +286,19 @@ class InvoiceTableModel(QAbstractTableModel):
                 result.append(replace(item, line_number=len(result) + 1))
         return result
 
+    def content_rows(self) -> list[tuple[int, InvoiceItem]]:
+        """Snapshot (chỉ số dòng trong bảng, bản sao item) của dòng có nội dung.
+
+        Trả về bản sao để worker nền đọc an toàn trong khi người dùng tiếp
+        tục gõ; chỉ số dòng giữ nguyên vị trí thật trên bảng nhập liệu để
+        kết quả khớp sản phẩm ánh xạ lại đúng dòng.
+        """
+        return [
+            (row, replace(item))
+            for row, item in enumerate(self._items)
+            if item.has_content()
+        ]
+
     def has_replaceable_content(self) -> bool:
         """Bảng còn nội dung hoặc lịch sử undo/redo sẽ mất nếu bị thay thế.
 
@@ -316,6 +329,19 @@ class InvoiceTableModel(QAbstractTableModel):
             )
         self.load_items(self.invoice_id, items)
         self.content_changed.emit()
+
+    def row_for_item(self, reference: InvoiceItem) -> int:
+        """Tìm lại vị trí hiện tại của một dòng theo danh tính (id) của item.
+
+        Chỉ số dòng đã snapshot không tin được: bảng có thể đổi cấu trúc sau
+        đó (xóa/chèn dòng, lưu dồn dòng trống, OCR nạp lại bảng). Trả về -1
+        khi dòng không còn tồn tại hoặc mô tả đã bị sửa khác snapshot —
+        người gọi phải khớp lại thay vì ghi đè nhầm dòng.
+        """
+        for row, item in enumerate(self._items):
+            if item.id == reference.id:
+                return row if item.description == reference.description else -1
+        return -1
 
     def apply_product(self, row: int, product: Product) -> bool:
         if not 0 <= row < len(self._items):
@@ -1197,6 +1223,10 @@ class InvoiceTableEditor(QFrame):
 
     def invoice_items(self) -> list[InvoiceItem]:
         return self.model.editable_items()
+
+    def content_rows(self) -> list[tuple[int, InvoiceItem]]:
+        """Snapshot (chỉ số dòng, bản sao item) cho khớp sản phẩm/đối soát."""
+        return self.model.content_rows()
 
     def has_replaceable_content(self) -> bool:
         """Bảng còn dữ liệu hoặc lịch sử hoàn tác sẽ mất nếu bị thay thế."""
