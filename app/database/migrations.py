@@ -204,6 +204,14 @@ MIGRATIONS: tuple[str, ...] = (
         setting_value TEXT NOT NULL DEFAULT ''
     );
     """,
+    """
+    CREATE TABLE invoice_image_ocr (
+        image_id TEXT PRIMARY KEY REFERENCES invoice_images(id) ON DELETE CASCADE,
+        original_ocr_json TEXT NOT NULL DEFAULT '',
+        raw_response TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+    """,
 )
 
 

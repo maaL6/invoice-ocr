@@ -128,7 +128,7 @@ class OcrLabMigrationTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def test_fresh_database_migrates_to_version_six_with_ocr_lab_tables(self) -> None:
+    def test_fresh_database_migrates_to_latest_with_ocr_lab_tables(self) -> None:
         database = Database(self.root / "fresh.sqlite3")
         database.initialize()
 
@@ -151,7 +151,6 @@ class OcrLabMigrationTest(unittest.TestCase):
                 for row in connection.execute("PRAGMA table_info(ocr_lab_documents)")
             }
 
-        self.assertEqual(6, version)
         self.assertEqual(len(MIGRATIONS), version)
         self.assertIn("ocr_lab_documents", tables)
         self.assertIn("ocr_lab_settings", tables)
@@ -210,9 +209,9 @@ class OcrLabMigrationTest(unittest.TestCase):
         self.assertEqual("CÔNG TY TEST", reopened.get_setting("company_name"))
         with database.connect() as connection:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        self.assertEqual(6, version)
+        self.assertEqual(len(MIGRATIONS), version)
 
-    def test_version_five_database_upgrades_to_six(self) -> None:
+    def test_version_five_database_upgrades_past_six(self) -> None:
         database = Database(self.root / "legacy.sqlite3")
         with database.connect() as connection:
             for version, script in enumerate(MIGRATIONS[:5], start=1):
@@ -229,9 +228,99 @@ class OcrLabMigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
-        self.assertEqual(6, version)
+        self.assertEqual(len(MIGRATIONS), version)
         self.assertIn("ocr_lab_documents", tables)
         self.assertIn("ocr_lab_settings", tables)
+
+
+class InvoiceImageOcrMigrationTest(unittest.TestCase):
+    """Migration 7 lưu payload OCR gốc theo từng ảnh của hồ sơ."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.database = Database(self.root / "ocr-payload.sqlite3")
+        self.database.initialize()
+        self.repository = InvoiceRepository(self.database)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_fresh_database_migrates_to_version_seven_with_payload_table(self) -> None:
+        with self.database.connect() as connection:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(invoice_image_ocr)")
+            }
+
+        self.assertEqual(7, version)
+        self.assertEqual(len(MIGRATIONS), version)
+        self.assertIn("invoice_image_ocr", tables)
+        self.assertEqual(
+            {"image_id", "original_ocr_json", "raw_response", "updated_at"},
+            columns,
+        )
+
+    def test_save_and_get_image_ocr_payload_round_trip(self) -> None:
+        invoice = self.repository.create()
+        image = self.repository.add_image(invoice.id, "hoa-don.png", "images/hoa-don.png")
+
+        saved = self.repository.save_image_ocr_payload(
+            image.id,
+            original_json='{"status": "success"}',
+            raw_response="phản hồi thô",
+        )
+        loaded = self.repository.get_image_ocr_payload(image.id)
+
+        self.assertIsNotNone(loaded)
+        self.assertEqual(image.id, loaded.image_id)  # type: ignore[union-attr]
+        self.assertEqual('{"status": "success"}', loaded.original_ocr_json)  # type: ignore[union-attr]
+        self.assertEqual("phản hồi thô", loaded.raw_response)  # type: ignore[union-attr]
+        self.assertEqual(saved.updated_at, loaded.updated_at)  # type: ignore[union-attr]
+
+        self.repository.save_image_ocr_payload(image.id, original_json='{"status": "review"}')
+        reloaded = self.repository.get_image_ocr_payload(image.id)
+
+        self.assertIsNotNone(reloaded)
+        self.assertEqual('{"status": "review"}', reloaded.original_ocr_json)  # type: ignore[union-attr]
+        self.assertEqual("", reloaded.raw_response)  # type: ignore[union-attr]
+
+    def test_deleting_invoice_cascades_to_image_ocr_payload(self) -> None:
+        invoice = self.repository.create()
+        image = self.repository.add_image(invoice.id, "hoa-don.png", "images/hoa-don.png")
+        self.repository.save_image_ocr_payload(image.id, original_json="{}")
+
+        self.assertTrue(self.repository.delete(invoice.id))
+
+        self.assertIsNone(self.repository.get_image(image.id))
+        self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
+
+    def test_version_six_database_upgrades_to_seven(self) -> None:
+        legacy = Database(self.root / "legacy.sqlite3")
+        with legacy.connect() as connection:
+            for version, script in enumerate(MIGRATIONS[:6], start=1):
+                connection.executescript(script)
+                connection.execute(f"PRAGMA user_version = {version}")
+
+        legacy.initialize()
+
+        with legacy.connect() as connection:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        self.assertEqual(7, version)
+        self.assertIn("invoice_image_ocr", tables)
 
 
 if __name__ == "__main__":

@@ -286,6 +286,19 @@ class InvoiceTableModel(QAbstractTableModel):
                 result.append(replace(item, line_number=len(result) + 1))
         return result
 
+    def has_replaceable_content(self) -> bool:
+        """Bảng còn nội dung hoặc lịch sử undo/redo sẽ mất nếu bị thay thế.
+
+        Khác editable_items() (lọc theo has_content): bảng vừa bị người dùng
+        xóa trắng nhưng còn hoàn tác được vẫn được coi là "có dữ liệu" — thay
+        bảng lúc đó sẽ xóa sạch undo stack, dữ liệu đã gõ mất vĩnh viễn.
+        """
+        return (
+            any(item.has_content() for item in self._items)
+            or bool(self._undo_stack)
+            or bool(self._redo_stack)
+        )
+
     def apply_structured_rows(self, rows: list[dict[str, object]]) -> None:
         """Điểm nhận dữ liệu chuẩn hóa từ OCR hoặc import trong tương lai."""
         allowed_keys = {column.key for column in INVOICE_COLUMNS if column.key != "line_number"}
@@ -1184,6 +1197,10 @@ class InvoiceTableEditor(QFrame):
 
     def invoice_items(self) -> list[InvoiceItem]:
         return self.model.editable_items()
+
+    def has_replaceable_content(self) -> bool:
+        """Bảng còn dữ liệu hoặc lịch sử hoàn tác sẽ mất nếu bị thay thế."""
+        return self.model.has_replaceable_content()
 
     def focus_first_cell(self) -> None:
         index = self.model.index(0, self.model.column_for_key("description"))

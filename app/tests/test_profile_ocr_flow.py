@@ -1,0 +1,470 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtGui import QImage  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from app.database.connection import Database  # noqa: E402
+from app.database.repositories import InvoiceRepository  # noqa: E402
+from app.domain.invoice import InvoiceImage  # noqa: E402
+from app.ocr_lab.api_client import ApiExchange, OcrApiError, OcrRunResult  # noqa: E402
+from app.ocr_lab.models import (  # noqa: E402
+    ApiProfile,
+    OcrTableResult,
+    OcrTableRow,
+    built_in_profiles,
+)
+from app.services.image_service import ImageService  # noqa: E402
+from app.ui.main_window import MainWindow  # noqa: E402
+from app.ui.ocr_config_dialog import OcrRunConfig  # noqa: E402
+
+
+class _FakeOcrApiClient:
+    """Giả lập OcrApiClient: trạng thái đặt ở class vì MainWindow tự khởi tạo."""
+
+    result: OcrRunResult | None = None
+    error: str | None = None
+    calls: list[dict[str, object]] = []
+    gate: threading.Event | None = None
+
+    def run(
+        self,
+        profile: ApiProfile,
+        image_bytes: bytes,
+        *,
+        api_key: str = "",
+        filename: str = "ocr-input.jpg",
+        mime_type: str = "image/jpeg",
+        prompt: str = "",
+    ) -> OcrRunResult:
+        cls = type(self)
+        if cls.gate is not None:
+            cls.gate.wait(timeout=5)
+        cls.calls.append(
+            {
+                "profile_id": profile.id,
+                "api_key": api_key,
+                "filename": filename,
+                "mime_type": mime_type,
+                "prompt": prompt,
+                "size": len(image_bytes),
+            }
+        )
+        if cls.error:
+            raise OcrApiError(cls.error)
+        if cls.result is None:
+            raise AssertionError("_FakeOcrApiClient chưa được gán kết quả.")
+        return cls.result
+
+
+class ProfileOcrFlowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        database = Database(root / "test.sqlite3")
+        database.initialize()
+        self.repository = InvoiceRepository(database)
+        self.data_dir = root
+        self.service = ImageService(root / "data", self.repository)
+        self.window = MainWindow(self.repository, self.service, data_dir=root)
+        self.source_image = root / "phieu-xuat.png"
+        image = QImage(64, 48, QImage.Format.Format_RGB32)
+        image.fill(0xFF4C86C6)
+        self.assertTrue(image.save(str(self.source_image)))
+
+        _FakeOcrApiClient.result = None
+        _FakeOcrApiClient.error = None
+        _FakeOcrApiClient.calls = []
+        _FakeOcrApiClient.gate = None
+        patcher = patch("app.ui.main_window.OcrApiClient", _FakeOcrApiClient)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        self._wait_for_background()
+        self.window.dirty = False
+        self.window.close()
+        self.window.deleteLater()
+        self.temp_dir.cleanup()
+
+    def _wait_for_background(self) -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if not self.window._background_tasks:
+                return
+            time.sleep(0.01)
+        self.fail("Tác vụ nền không hoàn tất trong thời gian kiểm thử.")
+
+    def _config(self) -> OcrRunConfig:
+        profile = next(
+            item
+            for item in built_in_profiles()
+            if item.id == "preset-google-gemini"
+        )
+        return OcrRunConfig(profile=profile, api_key="sk-test")
+
+    def _success_result(self) -> OcrRunResult:
+        rows = (
+            OcrTableRow(
+                line_number=1,
+                description="Giấy A4",
+                product_code="GA4",
+                unit="Ram",
+                requested_quantity="2",
+                actual_quantity="2",
+                unit_price="70000",
+                amount="140000",
+                confidence=0.9,
+            ),
+            OcrTableRow(
+                line_number=2,
+                description="Bút bi xanh",
+                unit="Cái",
+                actual_quantity="10",
+                unit_price="5000",
+                amount="50000",
+                confidence=0.7,
+            ),
+        )
+        return OcrRunResult(
+            canonical=OcrTableResult(status="success", rows=rows),
+            exchange=ApiExchange(
+                status_code=200,
+                elapsed_ms=42,
+                response_content_type="application/json",
+                raw_response='{"status": "success"}',
+                payload={"status": "success"},
+            ),
+        )
+
+    def _prepare_invoice_with_image(self) -> InvoiceImage:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        image = self.window._selected_image
+        self.assertIsNotNone(image)
+        assert image is not None
+        return image
+
+    def test_successful_ocr_fills_table_sets_review_and_saves_payload(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+
+        self.window._request_ocr()
+        self.assertFalse(self.window.image_viewer.ocr_button.isEnabled())
+        self._wait_for_background()
+
+        model = self.window.editor.model
+        self.assertEqual(
+            "Giấy A4", model.data(model.index(0, model.column_for_key("description")))
+        )
+        self.assertEqual(
+            "140000", model.data(model.index(0, model.column_for_key("amount")))
+        )
+        self.assertEqual(2, len(self.window.editor.invoice_items()))
+        self.assertTrue(self.window.dirty)
+
+        stored = self.repository.get_image(image.id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+        self.assertAlmostEqual(0.8, stored.ocr_confidence or 0)
+
+        payload = self.repository.get_image_ocr_payload(image.id)
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        self.assertIn("Giấy A4", payload.original_ocr_json)
+        self.assertEqual('{"status": "success"}', payload.raw_response)
+
+        call = _FakeOcrApiClient.calls[0]
+        self.assertEqual("sk-test", call["api_key"])
+        self.assertEqual("image/png", call["mime_type"])
+        self.assertEqual("preset-google-gemini", call["profile_id"])
+        self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
+        self.assertIn("Cần kiểm tra", self.window.image_viewer.ocr_status.text())
+        self.assertIn("2 dòng", self.window.statusBar().currentMessage())
+
+    def test_declining_replacement_keeps_manual_table_rows(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Dòng nhập tay")
+
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+        ) as question:
+            self.window._request_ocr()
+            self._wait_for_background()
+
+        self.assertTrue(question.called)
+        self.assertEqual("Dòng nhập tay", model.data(description))
+        self.assertEqual(1, len(self.window.editor.invoice_items()))
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+        self.assertIsNotNone(self.repository.get_image_ocr_payload(image.id))
+
+    def test_api_error_marks_image_error_with_message(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.error = "API trả HTTP 500: quota exceeded"
+
+        with patch.object(QMessageBox, "warning", return_value=None) as warning:
+            self.window._request_ocr()
+            self._wait_for_background()
+
+        self.assertTrue(warning.called)
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("error", stored.ocr_status)
+        self.assertIn("HTTP 500", stored.ocr_message)
+        self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
+        self.assertEqual([], self.window.editor.invoice_items())
+        self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
+
+    def test_saved_payload_is_reused_without_calling_api(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        result = self._success_result()
+        self.repository.save_image_ocr_payload(
+            image.id,
+            original_json=result.canonical.to_json(),
+            raw_response="raw",
+        )
+
+        with patch.object(QMessageBox, "exec", return_value=None), patch.object(
+            QMessageBox,
+            "clickedButton",
+            new=lambda box: next(
+                button for button in box.buttons() if "đã lưu" in button.text()
+            ),
+        ):
+            self.window._request_ocr()
+        self._wait_for_background()
+
+        self.assertEqual([], _FakeOcrApiClient.calls)
+        model = self.window.editor.model
+        self.assertEqual(
+            "Giấy A4", model.data(model.index(0, model.column_for_key("description")))
+        )
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+        self.assertTrue(self.window.dirty)
+
+    def test_saving_invoice_confirms_reviewed_images(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        self.assertTrue(self.window._save_current())
+
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("confirmed", stored.ocr_status)
+        self.assertAlmostEqual(0.8, stored.ocr_confidence or 0)
+        self.assertIn("Đã xác nhận", self.window.image_viewer.ocr_status.text())
+
+    def test_switching_invoice_mid_run_saves_payload_without_touching_table(
+        self,
+    ) -> None:
+        image = self._prepare_invoice_with_image()
+        first_invoice_id = self.window.current_invoice.id
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+
+        self.window._request_ocr()
+        self.window._create_invoice()
+        second_invoice_id = self.window.current_invoice.id
+        self.assertNotEqual(first_invoice_id, second_invoice_id)
+        gate.set()
+        self._wait_for_background()
+
+        # Bảng của hồ sơ mới không bị đổ dữ liệu OCR của hồ sơ trước.
+        self.assertEqual([], self.window.editor.invoice_items())
+        self.assertEqual(second_invoice_id, self.window.current_invoice.id)
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+        self.assertIsNotNone(self.repository.get_image_ocr_payload(image.id))
+        self.assertIn("mở lại hồ sơ", self.window.statusBar().currentMessage())
+
+    def test_deleting_image_mid_run_discards_result_without_error(self) -> None:
+        """Xóa ảnh trong lúc OCR chạy: bỏ kết quả, không ném IntegrityError."""
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+
+        self.window._request_ocr()
+        deleted = self.repository.delete_image(image.id)
+        self.assertIsNotNone(deleted)
+        gate.set()
+        self._wait_for_background()
+
+        self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
+        self.assertEqual([], self.window.editor.invoice_items())
+        self.assertFalse(self.window._ocr_pending)
+        self.assertIn(
+            "bỏ qua kết quả OCR", self.window.statusBar().currentMessage()
+        )
+
+    def test_close_during_ocr_resets_processing_and_drops_late_callbacks(
+        self,
+    ) -> None:
+        """Đóng cửa sổ giữa lúc OCR: hỏi trước, gỡ 'processing', bỏ callback."""
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+
+        self.window._request_ocr()
+        self.window.dirty = False
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+        ) as question:
+            self.assertFalse(self.window.close())
+        self.assertTrue(question.called)
+
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            self.assertTrue(self.window.close())
+
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("pending", stored.ocr_status)
+        self.assertIn("bị hủy", stored.ocr_message)
+
+        gate.set()
+        self._wait_for_background()
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        # Callback muộn đã bị bỏ: trạng thái không quay lại 'review'.
+        self.assertEqual("pending", stored.ocr_status)
+        self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
+
+    def test_switching_image_keeps_ocr_button_locked_while_running(self) -> None:
+        """Đổi ảnh trong lúc OCR chạy: nút Nhận dạng OCR vẫn bị khóa."""
+        self.window._create_invoice()
+        second_image = self.data_dir / "phieu-xuat-2.png"
+        image = QImage(64, 48, QImage.Format.Format_RGB32)
+        image.fill(0xFFC64C86)
+        self.assertTrue(image.save(str(second_image)))
+        self.window._import_images([self.source_image, second_image])
+        self._wait_for_background()
+        self.assertEqual(2, self.window.image_list.count())
+        self.window.image_list.setCurrentRow(0)
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+
+        self.window._request_ocr()
+        self.assertFalse(self.window.image_viewer.ocr_button.isEnabled())
+
+        self.window.image_list.setCurrentRow(1)
+        self.app.processEvents()
+        # set_image_data bật lại các nút khác nhưng nút OCR phải giữ khóa.
+        self.assertFalse(self.window.image_viewer.ocr_button.isEnabled())
+
+        gate.set()
+        self._wait_for_background()
+        self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
+
+    def test_saving_does_not_confirm_review_image_without_applied_result(
+        self,
+    ) -> None:
+        """Ảnh 'review' chưa áp kết quả vào bảng không được đóng dấu 'confirmed'."""
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Dòng nhập tay")
+
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+        ):
+            self.window._request_ocr()
+            self._wait_for_background()
+
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+
+        model.setData(description, "Dòng nhập tay (sửa)")
+        self.assertTrue(self.window._save_current())
+
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        # Kết quả OCR chưa từng vào bảng nên trạng thái phải giữ 'review'.
+        self.assertEqual("review", stored.ocr_status)
+
+    def test_stale_processing_status_is_reset_when_app_restarts(self) -> None:
+        """Ảnh kẹt 'processing' từ phiên trước được trả về 'pending' khi mở app."""
+        image = self._prepare_invoice_with_image()
+        self.repository.update_image_ocr_status(image.id, "processing")
+
+        window = MainWindow(self.repository, self.service, data_dir=self.data_dir)
+        try:
+            stored = self.repository.get_image(image.id)
+            assert stored is not None
+            self.assertEqual("pending", stored.ocr_status)
+            self.assertIn("gián đoạn", stored.ocr_message)
+        finally:
+            window.dirty = False
+            window.close()
+            window.deleteLater()
+
+    def test_cleared_table_with_undo_history_still_asks_before_replacement(
+        self,
+    ) -> None:
+        """Bảng xóa trắng còn hoàn tác được vẫn phải hỏi trước khi thay."""
+        self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Dòng sẽ bị xóa tạm")
+        model.setData(description, "")
+        self.assertEqual([], self.window.editor.invoice_items())
+        self.assertTrue(self.window.editor.has_replaceable_content())
+
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+        ) as question:
+            self.window._request_ocr()
+            self._wait_for_background()
+
+        self.assertTrue(question.called)
+        # Dữ liệu đã gõ vẫn cứu được bằng hoàn tác vì bảng không bị thay.
+        self.assertTrue(model.undo())
+        self.assertEqual("Dòng sẽ bị xóa tạm", model.data(description))
+
+
+if __name__ == "__main__":
+    unittest.main()

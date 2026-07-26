@@ -4,7 +4,13 @@ from dataclasses import asdict
 from uuid import uuid4
 
 from app.database.connection import Database
-from app.domain.invoice import Invoice, InvoiceImage, InvoiceItem, utc_now
+from app.domain.invoice import (
+    Invoice,
+    InvoiceImage,
+    InvoiceImageOcrPayload,
+    InvoiceItem,
+    utc_now,
+)
 
 
 class InvoiceRepository:
@@ -176,6 +182,66 @@ class InvoiceRepository:
                 "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
             ).fetchone()
         return self._image_from_row(row) if row else None
+
+    def reset_stale_ocr_processing(self, *, message: str = "") -> int:
+        """Trả ảnh kẹt 'processing' về 'pending' khi mở lại ứng dụng.
+
+        App thoát/crash giữa lúc OCR chạy sẽ để lại ocr_status='processing'
+        mồ côi trong DB; không còn tác vụ nào cập nhật tiếp nên ảnh hiển thị
+        "Đang nhận dạng" vô thời hạn. Gọi hàm này lúc khởi động để đưa các
+        ảnh đó về 'pending' kèm thông điệp giải thích. Trả về số ảnh đã reset.
+        """
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images
+                SET ocr_status = 'pending', ocr_confidence = NULL, ocr_message = ?
+                WHERE ocr_status = 'processing'
+                """,
+                (message,),
+            )
+        return cursor.rowcount
+
+    def save_image_ocr_payload(
+        self,
+        image_id: str,
+        *,
+        original_json: str,
+        raw_response: str = "",
+    ) -> InvoiceImageOcrPayload:
+        """Lưu (upsert) payload OCR gốc của một ảnh hồ sơ."""
+        payload = InvoiceImageOcrPayload(
+            image_id=image_id,
+            original_ocr_json=original_json,
+            raw_response=raw_response,
+            updated_at=utc_now(),
+        )
+        with self.database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO invoice_image_ocr(
+                    image_id, original_ocr_json, raw_response, updated_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(image_id) DO UPDATE SET
+                    original_ocr_json=excluded.original_ocr_json,
+                    raw_response=excluded.raw_response,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    payload.image_id,
+                    payload.original_ocr_json,
+                    payload.raw_response,
+                    payload.updated_at,
+                ),
+            )
+        return payload
+
+    def get_image_ocr_payload(self, image_id: str) -> InvoiceImageOcrPayload | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM invoice_image_ocr WHERE image_id = ?", (image_id,)
+            ).fetchone()
+        return InvoiceImageOcrPayload(**dict(row)) if row else None
 
     def update_image_assets(
         self,

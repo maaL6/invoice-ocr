@@ -63,6 +63,16 @@ class InvoiceImage:
 
 
 @dataclass(slots=True)
+class InvoiceImageOcrPayload:
+    """Payload OCR gốc lưu theo từng ảnh của hồ sơ."""
+
+    image_id: str
+    original_ocr_json: str = ""
+    raw_response: str = ""
+    updated_at: str = ""
+
+
+@dataclass(slots=True)
 class InvoiceItem:
     """Một dòng dữ liệu có khóa ổn định để giao diện và OCR dùng chung."""
 
