@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QSize, QThreadPool, QTimer, Qt
+from PySide6.QtCore import QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -33,14 +30,15 @@ from app.database.product_repository import ProductRepository
 from app.domain.invoice import Invoice, InvoiceImage
 from app.services.image_service import ImageService, SUPPORTED_IMAGE_EXTENSIONS
 from app.services.image_processing import ImageEditRecipe
-from app.ui.background_task import BackgroundTask
+from app.ui.background_task import BackgroundDispatchMixin
+from app.ui.image_edit_controller import ImageEditControllerMixin
 from app.ui.image_viewer import ImageViewer, OCR_STATUS_LABELS
 from app.ui.invoice_editor import InvoiceEditor
 from app.ui.invoice_table import InvoiceTableEditor
 from app.ui.product_catalog import ProductCatalogDialog
 
 
-class MainWindow(QMainWindow):
+class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow):
     def __init__(
         self,
         repository: InvoiceRepository,
@@ -57,11 +55,7 @@ class MainWindow(QMainWindow):
         self._selected_image: InvoiceImage | None = None
         self._editing_image: InvoiceImage | None = None
         self._edit_recipe = ImageEditRecipe()
-        self._thread_pool = QThreadPool.globalInstance()
-        self._background_tasks: dict[str, BackgroundTask] = {}
-        self._background_callbacks: dict[
-            str, tuple[Callable[[object], None], Callable[[str], None]]
-        ] = {}
+        self._init_background_dispatch()
         self._preview_generation = 0
         self._image_save_pending = False
         self._image_import_pending = False
@@ -516,169 +510,26 @@ class MainWindow(QMainWindow):
             ocr_confidence=image.ocr_confidence,
         )
 
-    def _begin_image_edit(self) -> None:
-        if self._selected_image is None:
-            return
-        if self._editing_image is not None:
-            return
-        self._editing_image = self._selected_image
-        self._edit_recipe = self.image_service.recipe_for(self._editing_image)
-        self._set_image_edit_locked(True)
-        self.image_viewer.set_edit_mode(True, self._edit_recipe)
-        self.image_viewer.set_edit_busy(False)
-        self._render_image_edit(show_crop=False)
+    def _load_edit_recipe(self, image: InvoiceImage) -> ImageEditRecipe:
+        return self.image_service.recipe_for(image)
 
-    def _rotate_image_edit(self, degrees: int) -> None:
-        if self._editing_image is None:
-            self._begin_image_edit()
-        if self._editing_image is None:
-            return
-        self._exit_image_compare()
-        self._capture_crop_points()
-        self._edit_recipe = replace(
-            self._edit_recipe,
-            rotation=(self._edit_recipe.rotation + degrees) % 360,
-            crop_points=(),
-        )
-        self.image_viewer.crop_button.blockSignals(True)
-        self.image_viewer.crop_button.setChecked(False)
-        self.image_viewer.crop_button.blockSignals(False)
-        self._render_image_edit(show_crop=False)
+    def _preview_image(self) -> InvoiceImage | None:
+        return self._editing_image
 
-    def _toggle_crop_edit(self, enabled: bool) -> None:
-        if self._editing_image is None:
-            self._begin_image_edit()
-        if self._editing_image is None:
-            return
-        self._exit_image_compare()
-        if enabled:
-            points = self._edit_recipe.crop_points
-            base_recipe = replace(self._edit_recipe, crop_points=())
-            self._render_image_edit(recipe=base_recipe, show_crop=False)
-            self.image_viewer.set_crop_points(points)
-        else:
-            self._capture_crop_points()
-            self._render_image_edit(show_crop=False)
+    def _preview_bytes_work(self, image: InvoiceImage, recipe: ImageEditRecipe) -> bytes:
+        return self.image_service.preview_bytes(image, recipe)
 
-    def _detect_document(self) -> None:
-        if self._editing_image is None:
-            self._begin_image_edit()
-        if self._editing_image is None:
-            return
-        self._exit_image_compare()
-        image = self._editing_image
-        rotation = self._edit_recipe.rotation
-        self.image_viewer.set_edit_busy(True)
-        self.statusBar().showMessage("Đang tìm vùng giấy…")
+    def _show_preview_bytes(self, image: InvoiceImage, data: bytes) -> None:
+        pixmap = QPixmap()
+        pixmap.loadFromData(data)
+        self.image_viewer.set_preview_pixmap(pixmap)
 
-        def succeeded(result: object) -> None:
-            if self._editing_image is None or self._editing_image.id != image.id:
-                return
-            points = tuple(result)  # type: ignore[arg-type]
-            self.image_viewer.set_edit_busy(False)
-            self._edit_recipe = replace(self._edit_recipe, crop_points=points)
-            self._render_image_edit(
-                recipe=replace(self._edit_recipe, crop_points=()), show_crop=False
-            )
-            self.image_viewer.set_crop_points(points)
-            self.statusBar().showMessage("Đã gợi ý bốn góc; hãy kéo lại nếu cần", 4000)
+    def _preview_render_failed(self, image: InvoiceImage, message: str) -> None:
+        if self._editing_image is not None and self._editing_image.id == image.id:
+            QMessageBox.warning(self, "Không thể tạo xem trước", message)
 
-        def failed(message: str) -> None:
-            if self._editing_image is not None and self._editing_image.id == image.id:
-                self.image_viewer.set_edit_busy(False)
-                QMessageBox.warning(self, "Không thể phát hiện vùng giấy", message)
-
-        self._start_background(
-            lambda: self.image_service.detect_document(image, rotation=rotation),
-            succeeded,
-            failed,
-        )
-
-    def _change_image_preset(self, preset: str) -> None:
-        if self._editing_image is None:
-            return
-        self._exit_image_compare()
-        crop_visible = self.image_viewer.crop_button.isChecked()
-        self._capture_crop_points()
-        self._edit_recipe = replace(self._edit_recipe, preset=preset)
-        if crop_visible:
-            points = self._edit_recipe.crop_points
-            self._render_image_edit(
-                recipe=replace(self._edit_recipe, crop_points=()), show_crop=False
-            )
-            self.image_viewer.set_crop_points(points)
-        else:
-            self._render_image_edit(show_crop=False)
-
-    def _compare_original(self, original: bool) -> None:
-        if self._editing_image is None:
-            return
-        if original:
-            self._capture_crop_points()
-            self.image_viewer.view.disable_crop()
-            self._render_image_edit(recipe=ImageEditRecipe(), show_crop=False)
-            return
-        crop_visible = self.image_viewer.crop_button.isChecked()
-        if crop_visible:
-            points = self._edit_recipe.crop_points
-            self._render_image_edit(
-                recipe=replace(self._edit_recipe, crop_points=()), show_crop=False
-            )
-            self.image_viewer.set_crop_points(points)
-        else:
-            self._render_image_edit(show_crop=False)
-
-    def _exit_image_compare(self) -> None:
-        if not self.image_viewer.compare_button.isChecked():
-            return
-        self.image_viewer.compare_button.blockSignals(True)
-        self.image_viewer.compare_button.setChecked(False)
-        self.image_viewer.compare_button.blockSignals(False)
-
-    def _capture_crop_points(self) -> None:
-        points = self.image_viewer.current_crop_points()
-        if points:
-            self._edit_recipe = replace(self._edit_recipe, crop_points=points)
-
-    def _render_image_edit(
-        self,
-        *,
-        recipe: ImageEditRecipe | None = None,
-        show_crop: bool = False,
-    ) -> None:
-        if self._editing_image is None:
-            return
-        image = self._editing_image
-        recipe_snapshot = recipe or self._edit_recipe
-        self._preview_generation += 1
-        generation = self._preview_generation
-
-        def succeeded(result: object) -> None:
-            if (
-                self._editing_image is None
-                or self._editing_image.id != image.id
-                or generation != self._preview_generation
-            ):
-                return
-            pixmap = QPixmap()
-            pixmap.loadFromData(bytes(result))  # type: ignore[arg-type]
-            self.image_viewer.set_preview_pixmap(pixmap)
-            if show_crop:
-                self.image_viewer.set_crop_points(self._edit_recipe.crop_points)
-
-        def failed(message: str) -> None:
-            if (
-                self._editing_image is not None
-                and self._editing_image.id == image.id
-                and generation == self._preview_generation
-            ):
-                QMessageBox.warning(self, "Không thể tạo xem trước", message)
-
-        self._start_background(
-            lambda: self.image_service.preview_bytes(image, recipe_snapshot),
-            succeeded,
-            failed,
-        )
+    def _detect_document_work(self, image: InvoiceImage, rotation: int) -> object:
+        return self.image_service.detect_document(image, rotation=rotation)
 
     def _save_image_edit(self) -> bool:
         if self._editing_image is None or self._image_save_pending:
@@ -760,36 +611,6 @@ class MainWindow(QMainWindow):
         item = self.image_list.currentItem()
         if item is not None:
             item.setData(Qt.ItemDataRole.UserRole, image)
-
-    def _start_background(
-        self,
-        work: Callable[[], object],
-        succeeded: Callable[[object], None],
-        failed: Callable[[str], None],
-    ) -> None:
-        task = BackgroundTask(work, QApplication.instance())
-        self._background_tasks[task.task_id] = task
-        self._background_callbacks[task.task_id] = (succeeded, failed)
-        task.signals.succeeded.connect(self._background_succeeded)
-        task.signals.failed.connect(self._background_failed)
-        task.signals.finished.connect(self._background_finished)
-        self._thread_pool.start(task)
-
-    def _background_succeeded(self, task_id: str, result: object) -> None:
-        callbacks = self._background_callbacks.get(task_id)
-        if callbacks is not None:
-            callbacks[0](result)
-
-    def _background_failed(self, task_id: str, message: str) -> None:
-        callbacks = self._background_callbacks.get(task_id)
-        if callbacks is not None:
-            callbacks[1](message)
-
-    def _background_finished(self, task_id: str) -> None:
-        self._background_callbacks.pop(task_id, None)
-        task = self._background_tasks.pop(task_id, None)
-        if task is not None:
-            task.signals.deleteLater()
 
     def _set_image_edit_locked(self, locked: bool) -> None:
         self.invoice_list.setEnabled(not locked)
