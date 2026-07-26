@@ -181,6 +181,29 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_invoice_images_processing_status
         ON invoice_images(processing_status, display_order);
     """,
+    """
+    CREATE TABLE IF NOT EXISTS ocr_lab_documents (
+        id TEXT PRIMARY KEY,
+        image_path TEXT NOT NULL UNIQUE,
+        image_name TEXT NOT NULL,
+        document_date TEXT NOT NULL DEFAULT '',
+        note_text TEXT NOT NULL DEFAULT '',
+        original_ocr_json TEXT NOT NULL DEFAULT '',
+        corrected_ocr_json TEXT NOT NULL DEFAULT '',
+        raw_response TEXT NOT NULL DEFAULT '',
+        added_to_batch INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        sort_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ocr_lab_documents_batch
+        ON ocr_lab_documents(added_to_batch, updated_at);
+
+    CREATE TABLE IF NOT EXISTS ocr_lab_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_value TEXT NOT NULL DEFAULT ''
+    );
+    """,
 )
 
 

@@ -28,6 +28,9 @@ from PySide6.QtWidgets import (
 from app.database.repositories import InvoiceRepository
 from app.database.product_repository import ProductRepository
 from app.domain.invoice import Invoice, InvoiceImage
+from app.ocr_lab.main_window import OcrLabWindow
+from app.ocr_lab.profile_store import ApiProfileStore, migrate_legacy_api_profiles
+from app.ocr_lab.session_store import OcrSessionStore
 from app.services.image_service import ImageService, SUPPORTED_IMAGE_EXTENSIONS
 from app.services.image_processing import ImageEditRecipe
 from app.ui.background_task import BackgroundDispatchMixin
@@ -44,11 +47,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         repository: InvoiceRepository,
         image_service: ImageService,
         parent: QWidget | None = None,
+        data_dir: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.repository = repository
         self.product_repository = ProductRepository(repository.database)
         self.image_service = image_service
+        # Thư mục dữ liệu app chính; suy ra từ vị trí database khi không truyền
+        # (giữ tương thích với các chỗ dựng MainWindow trực tiếp trong test).
+        self.data_dir = Path(data_dir) if data_dir is not None else repository.database.path.parent
+        self._batch_window: OcrLabWindow | None = None
         self.current_invoice: Invoice | None = None
         self.dirty = False
         self._changing_selection = False
@@ -221,6 +229,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.catalog_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
         self.catalog_action.triggered.connect(self._open_product_catalog)
 
+        self.batch_ocr_action = QAction("Xử lý lô OCR…", self)
+        self.batch_ocr_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.batch_ocr_action.triggered.connect(self._open_batch_ocr)
+
         self.exit_action = QAction("Thoát", self)
         self.exit_action.setShortcut(QKeySequence.StandardKey.Quit)
         self.exit_action.triggered.connect(self.close)
@@ -237,6 +249,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         toolbar.addSeparator()
         toolbar.addAction(self.add_image_action)
         toolbar.addAction(self.catalog_action)
+        toolbar.addAction(self.batch_ocr_action)
         toolbar.addSeparator()
         toolbar.addAction(self.save_action)
         toolbar.addAction(self.delete_action)
@@ -259,9 +272,42 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         data_menu = self.menuBar().addMenu("&Dữ liệu")
         data_menu.addAction(self.catalog_action)
+        data_menu.addAction(self.batch_ocr_action)
 
     def _open_product_catalog(self) -> None:
         ProductCatalogDialog(self.product_repository, parent=self).exec()
+
+    def _open_batch_ocr(self) -> None:
+        """Mở cửa sổ Xử lý lô OCR dùng chung Database với app chính."""
+        if self._batch_window is not None:
+            if self._batch_window.isVisible():
+                # Chỉ giữ một instance: đưa cửa sổ đang mở lên trước.
+                self._batch_window.raise_()
+                self._batch_window.activateWindow()
+                return
+            # Cửa sổ cũ đã đóng: bỏ instance cũ để dựng lại từ đầu.
+            self._batch_window.deleteLater()
+            self._batch_window = None
+        profile_path = migrate_legacy_api_profiles(self.data_dir)
+        window = OcrLabWindow(
+            ApiProfileStore(profile_path),
+            product_repository=self.product_repository,
+            session_store=OcrSessionStore(self.repository.database),
+        )
+        window.setWindowTitle("Xử lý lô OCR")
+        self._batch_window = window
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _close_batch_window(self) -> None:
+        """Đóng cửa sổ Xử lý lô OCR (nếu đang mở) khi app chính thoát."""
+        if self._batch_window is None:
+            return
+        window = self._batch_window
+        self._batch_window = None
+        window.close()
+        window.deleteLater()
 
     def _choose_product(self) -> None:
         if self.current_invoice is None:
@@ -793,6 +839,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._can_leave_image_edit() and self._can_leave_current():
+            # Chỉ đóng cửa sổ lô khi thực sự thoát (user không bấm Cancel).
+            self._close_batch_window()
             event.accept()
         else:
             event.ignore()
