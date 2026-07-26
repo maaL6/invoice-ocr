@@ -19,6 +19,8 @@ from app.ocr_lab.models import (
     normalize_ocr_payload,
 )
 
+DEFAULT_USER_AGENT = "InvoiceOCR-ApiLab/1.0"
+
 
 class OcrApiError(RuntimeError):
     pass
@@ -61,7 +63,7 @@ class OcrApiClient:
             else derive_models_endpoint(profile.endpoint)
         )
         _validate_endpoint(endpoint, "Endpoint models")
-        headers = {"Accept": "application/json", **profile.extra_headers}
+        headers = _request_headers(profile)
         if api_key.strip() and profile.api_key_header.strip():
             headers[profile.api_key_header.strip()] = (
                 f"{profile.api_key_prefix}{api_key.strip()}"
@@ -193,7 +195,7 @@ class OcrApiClient:
         if not image_bytes:
             raise ValueError("Ảnh gửi OCR đang trống.")
 
-        headers = {"Accept": "application/json", **profile.extra_headers}
+        headers = _request_headers(profile)
         if api_key.strip() and profile.api_key_header.strip():
             headers[profile.api_key_header.strip()] = (
                 f"{profile.api_key_prefix}{api_key.strip()}"
@@ -317,6 +319,14 @@ class OcrApiClient:
             headers=headers,
             method="POST",
         )
+
+
+def _request_headers(profile: ApiProfile) -> dict[str, str]:
+    return {
+        "Accept": "application/json",
+        "User-Agent": DEFAULT_USER_AGENT,
+        **profile.extra_headers,
+    }
 
 
 def _multipart_body(
