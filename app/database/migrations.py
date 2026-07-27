@@ -181,6 +181,55 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_invoice_images_processing_status
         ON invoice_images(processing_status, display_order);
     """,
+    """
+    CREATE TABLE IF NOT EXISTS ocr_lab_documents (
+        id TEXT PRIMARY KEY,
+        image_path TEXT NOT NULL UNIQUE,
+        image_name TEXT NOT NULL,
+        document_date TEXT NOT NULL DEFAULT '',
+        note_text TEXT NOT NULL DEFAULT '',
+        original_ocr_json TEXT NOT NULL DEFAULT '',
+        corrected_ocr_json TEXT NOT NULL DEFAULT '',
+        raw_response TEXT NOT NULL DEFAULT '',
+        added_to_batch INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        sort_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ocr_lab_documents_batch
+        ON ocr_lab_documents(added_to_batch, updated_at);
+
+    CREATE TABLE IF NOT EXISTS ocr_lab_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_value TEXT NOT NULL DEFAULT ''
+    );
+    """,
+    """
+    CREATE TABLE invoice_image_ocr (
+        image_id TEXT PRIMARY KEY REFERENCES invoice_images(id) ON DELETE CASCADE,
+        original_ocr_json TEXT NOT NULL DEFAULT '',
+        raw_response TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+    """,
+    """
+    ALTER TABLE invoice_image_ocr ADD COLUMN source_edit_version INTEGER;
+
+    UPDATE invoice_image_ocr
+    SET source_edit_version = (
+        SELECT CASE
+            WHEN invoice_image_ocr.updated_at >= invoice_images.updated_at
+                THEN invoice_images.edit_version
+            ELSE NULL
+        END
+        FROM invoice_images
+        WHERE invoice_images.id = invoice_image_ocr.image_id
+    );
+    """,
+    """
+    ALTER TABLE invoice_items
+        ADD COLUMN ocr_source_text TEXT NOT NULL DEFAULT '';
+    """,
 )
 
 

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from app.database.connection import Database
 from app.domain.invoice import utc_now
-from app.ocr_lab.models import OcrTableResult, normalize_ocr_payload
+from app.ocr.models import OcrTableResult, normalize_ocr_payload
 
 
 @dataclass(frozen=True, slots=True)

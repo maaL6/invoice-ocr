@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from app.ocr_lab.models import ApiProfile
+from app.ocr.models import ApiProfile
 
 
 class ApiProfileStore:

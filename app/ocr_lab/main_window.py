@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QSize, QThreadPool, Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QCloseEvent,
@@ -47,8 +46,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.ocr_lab.api_client import ModelListResult, OcrApiClient, OcrRunResult
-from app.ocr_lab.models import (
+from app.ocr.api_client import ModelListResult, OcrApiClient, OcrRunResult
+from app.ocr.models import (
     DEFAULT_TABLE_PROMPT,
     OCR_TABLE_FIELDS,
     ApiProfile,
@@ -73,9 +72,14 @@ from app.services.invoice_business_engine import (
     AUDIT_WARNING_PRICE,
     InvoiceAuditResult,
     InvoiceBusinessEngine,
-    decimal_json,
     format_decimal,
     format_money,
+)
+from app.services.ocr_workflow import (
+    build_audit_result,
+    build_matched_result,
+    compute_manual_edits,
+    manual_corrections,
 )
 from app.services.invoice_excel_export import (
     InvoiceExportMetadata,
@@ -98,7 +102,8 @@ from app.services.image_processing import (
     ImageEditRecipe,
     ImageProcessor,
 )
-from app.ui.background_task import BackgroundTask
+from app.ui.background_task import BackgroundDispatchMixin
+from app.ui.image_edit_controller import ImageEditControllerMixin
 from app.ui.image_viewer import ImageViewer
 
 
@@ -141,7 +146,12 @@ class BatchExportPreparation:
     problems: tuple[str, ...] = ()
 
 
-class OcrLabWindow(QMainWindow):
+class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow):
+    _DETECT_BUSY_MESSAGE = "Đang tìm vùng bảng/tờ giấy…"
+    _DETECT_DONE_MESSAGE = "Đã gợi ý bốn góc; hãy kéo sát vùng bảng cần OCR"
+    _DETECT_DONE_TIMEOUT = 5000
+    _DETECT_FAIL_TITLE = "Không thể phát hiện vùng ảnh"
+
     def __init__(
         self,
         profile_store: ApiProfileStore,
@@ -184,11 +194,7 @@ class OcrLabWindow(QMainWindow):
         self._ocr_running = False
         self._models_running = False
         self._closing = False
-        self._thread_pool = QThreadPool.globalInstance()
-        self._background_tasks: dict[str, BackgroundTask] = {}
-        self._background_callbacks: dict[
-            str, tuple[Callable[[object], None], Callable[[str], None]]
-        ] = {}
+        self._init_background_dispatch()
 
         self.setWindowTitle("OCR API Lab — Bảng vật tư")
         self.setMinimumSize(1200, 720)
@@ -935,6 +941,17 @@ class OcrLabWindow(QMainWindow):
         self.choose_match_button.setEnabled(enabled and has_matches)
         self.copy_match_json_button.setEnabled(has_matches)
 
+    def reload_product_catalog(self) -> None:
+        """Nạp lại cache và tính lại kết quả trong phiên Lab hiện tại."""
+        if self.product_matcher is not None:
+            self.product_matcher.reload_cache()
+        self._refresh_catalog_status()
+        self._run_product_matching()
+
+    def _catalog_dialog_changed(self) -> None:
+        """Nhập Excel từ dialog chọn sản phẩm phải làm mới phiên Lab."""
+        self.reload_product_catalog()
+
     def _import_product_catalog(self) -> None:
         if self.product_repository is None or self.product_matcher is None:
             return
@@ -1074,6 +1091,7 @@ class OcrLabWindow(QMainWindow):
             select_mode=True,
             parent=self,
         )
+        dialog.catalog_changed.connect(self._catalog_dialog_changed)
         dialog.search.setText(self._match_results[row].raw_text)
         dialog.refresh()
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -1104,67 +1122,14 @@ class OcrLabWindow(QMainWindow):
         )
 
     def matched_result_dict(self) -> dict[str, object]:
-        if self._ocr_result is None:
-            return {
-                "schema_version": "invoice-table-matched/2.0",
-                "status": "empty",
-                "rows": [],
-                "summary": {"ok": 0, "warning": 0, "unknown": 0},
-            }
-        rows: list[dict[str, object]] = []
-        for ocr_row, match in zip(self._ocr_result.rows, self._match_results):
-            values = ocr_row.to_dict()
-            product = match.product if match.is_accepted else None
-            if product is not None:
-                values.update(
-                    {
-                        "description": product.name,
-                        "product_code": product.code,
-                        "unit": product.unit or ocr_row.unit,
-                        "unit_price": product.unit_price or ocr_row.unit_price,
-                    }
-                )
-            values["product_match"] = {
-                "status": match.status,
-                "type": match.match_type,
-                "score": match.score,
-                "raw_description": match.raw_text,
-                "matched_alias": match.matched_alias,
-                "product_id": product.id if product is not None else None,
-                "specification": product.specification if product is not None else "",
-            }
-            rows.append(values)
-        summary = {
-            "ok": sum(item.status == MATCH_OK for item in self._match_results),
-            "warning": sum(item.status == MATCH_WARNING for item in self._match_results),
-            "unknown": sum(item.status == MATCH_UNKNOWN for item in self._match_results),
-        }
-        return {
-            "schema_version": "invoice-table-matched/2.0",
-            "status": "success" if summary["unknown"] == 0 else "review",
-            "rows": rows,
-            "summary": summary,
-            "manual_corrections": self._manual_corrections(),
-        }
+        return build_matched_result(
+            self._ocr_result,
+            self._match_results,
+            self._manual_corrections(),
+        )
 
     def _manual_corrections(self) -> list[dict[str, object]]:
-        if self._raw_ocr_result is None or self._ocr_result is None:
-            return []
-        corrections: list[dict[str, object]] = []
-        for row_index, key in sorted(self._manual_edits):
-            if row_index >= len(self._raw_ocr_result.rows) or row_index >= len(
-                self._ocr_result.rows
-            ):
-                continue
-            corrections.append(
-                {
-                    "line_number": self._ocr_result.rows[row_index].line_number,
-                    "field": key,
-                    "original": getattr(self._raw_ocr_result.rows[row_index], key),
-                    "corrected": getattr(self._ocr_result.rows[row_index], key),
-                }
-            )
-        return corrections
+        return manual_corrections(self._raw_ocr_result, self._ocr_result)
 
     def _copy_matched_json(self) -> None:
         QApplication.clipboard().setText(
@@ -1250,38 +1215,7 @@ class OcrLabWindow(QMainWindow):
         self.copy_audit_json_button.setEnabled(bool(self._audit_results))
 
     def audit_result_dict(self) -> dict[str, object]:
-        counts = {
-            status: sum(item.status == status for item in self._audit_results)
-            for status in (
-                AUDIT_OK,
-                AUDIT_WARNING_MATCH,
-                AUDIT_WARNING_PRICE,
-                AUDIT_WARNING_MATH,
-                AUDIT_WARNING_DATA,
-                AUDIT_UNKNOWN,
-            )
-        }
-        total = sum(
-            (item.calculated_amount or 0 for item in self._audit_results),
-            start=0,
-        )
-        return {
-            "schema_version": "invoice-audit/3.0",
-            "invoice_meta": {
-                "total_invoice_amount": decimal_json(total),
-                "line_count": len(self._audit_results),
-            },
-            "items": [item.to_dict() for item in self._audit_results],
-            "manual_corrections": self._manual_corrections(),
-            "summary": {
-                "ok": counts[AUDIT_OK],
-                "warning_match": counts[AUDIT_WARNING_MATCH],
-                "warning_price": counts[AUDIT_WARNING_PRICE],
-                "warning_math": counts[AUDIT_WARNING_MATH],
-                "warning_data": counts[AUDIT_WARNING_DATA],
-                "unknown": counts[AUDIT_UNKNOWN],
-            },
-        }
+        return build_audit_result(self._audit_results, self._manual_corrections())
 
     def _copy_audit_json(self) -> None:
         QApplication.clipboard().setText(
@@ -2021,123 +1955,38 @@ class OcrLabWindow(QMainWindow):
         self._editing_image = None
         self._selected_image = value
         self.image_viewer.set_edit_mode(False)
-        self._render_preview(value.recipe)
+        self._render_recipe_preview(value.recipe)
         self._restore_image_state(value)
 
-    def _begin_image_edit(self) -> None:
-        if self._selected_image is None or self._editing_image is not None:
-            return
-        self._editing_image = self._selected_image
-        self._edit_recipe = self._selected_image.recipe
-        self._set_edit_locked(True)
-        self.image_viewer.set_edit_mode(True, self._edit_recipe)
-        self.image_viewer.set_edit_busy(False)
-        self._render_preview(self._edit_recipe)
+    def _load_edit_recipe(self, image: LabImage) -> ImageEditRecipe:
+        return image.recipe
 
-    def _rotate_image_edit(self, degrees: int) -> None:
-        if self._editing_image is None:
-            self._begin_image_edit()
-        if self._editing_image is None:
-            return
-        self._exit_compare()
-        self._capture_crop_points()
-        self._edit_recipe = replace(
-            self._edit_recipe,
-            rotation=(self._edit_recipe.rotation + degrees) % 360,
-            crop_points=(),
-        )
-        self.image_viewer.crop_button.blockSignals(True)
-        self.image_viewer.crop_button.setChecked(False)
-        self.image_viewer.crop_button.blockSignals(False)
-        self._render_preview(self._edit_recipe)
+    def _preview_image(self) -> LabImage | None:
+        return self._selected_image
 
-    def _toggle_crop_edit(self, enabled: bool) -> None:
-        if self._editing_image is None:
-            self._begin_image_edit()
-        if self._editing_image is None:
-            return
-        self._exit_compare()
-        if enabled:
-            points = self._edit_recipe.crop_points
-            self._render_preview(replace(self._edit_recipe, crop_points=()))
-            self.image_viewer.set_crop_points(points)
-        else:
-            self._capture_crop_points()
-            self._render_preview(self._edit_recipe)
+    def _preview_bytes_work(self, image: LabImage, recipe: ImageEditRecipe) -> bytes:
+        return self.processor.preview_bytes(image.path, recipe)
 
-    def _detect_document(self) -> None:
-        if self._editing_image is None:
-            self._begin_image_edit()
-        image = self._editing_image
-        if image is None:
-            return
-        self._exit_compare()
-        rotation = self._edit_recipe.rotation
-        self.image_viewer.set_edit_busy(True)
-        self.statusBar().showMessage("Đang tìm vùng bảng/tờ giấy…")
+    def _show_preview_bytes(self, image: LabImage, data: bytes) -> None:
+        self.image_viewer.set_image_data(data, image.path.name)
 
-        def succeeded(result: object) -> None:
-            if self._editing_image is None or self._editing_image.id != image.id:
-                return
-            points = tuple(result)  # type: ignore[arg-type]
-            self.image_viewer.set_edit_busy(False)
-            self._edit_recipe = replace(self._edit_recipe, crop_points=points)
-            self._render_preview(replace(self._edit_recipe, crop_points=()))
-            self.image_viewer.set_crop_points(points)
-            self.statusBar().showMessage(
-                "Đã gợi ý bốn góc; hãy kéo sát vùng bảng cần OCR", 5000
-            )
+    def _preview_render_failed(self, image: LabImage, message: str) -> None:
+        self.image_viewer.clear()
+        self.statusBar().showMessage(f"Không thể tạo xem trước: {message}", 6000)
 
-        def failed(message: str) -> None:
-            if self._editing_image is not None and self._editing_image.id == image.id:
-                self.image_viewer.set_edit_busy(False)
-                QMessageBox.warning(self, "Không thể phát hiện vùng ảnh", message)
-
-        self._start_background(
-            lambda: self.processor.detect_document(image.path, rotation=rotation),
-            succeeded,
-            failed,
-        )
-
-    def _change_image_preset(self, preset: str) -> None:
-        if self._editing_image is None:
-            return
-        self._exit_compare()
-        crop_visible = self.image_viewer.crop_button.isChecked()
-        self._capture_crop_points()
-        self._edit_recipe = replace(self._edit_recipe, preset=preset)
-        if crop_visible:
-            points = self._edit_recipe.crop_points
-            self._render_preview(replace(self._edit_recipe, crop_points=()))
-            self.image_viewer.set_crop_points(points)
-        else:
-            self._render_preview(self._edit_recipe)
-
-    def _compare_original(self, original: bool) -> None:
-        if self._editing_image is None:
-            return
-        if original:
-            self._capture_crop_points()
-            self.image_viewer.view.disable_crop()
-            self._render_preview(ImageEditRecipe())
-            return
-        if self.image_viewer.crop_button.isChecked():
-            points = self._edit_recipe.crop_points
-            self._render_preview(replace(self._edit_recipe, crop_points=()))
-            self.image_viewer.set_crop_points(points)
-        else:
-            self._render_preview(self._edit_recipe)
+    def _detect_document_work(self, image: LabImage, rotation: int) -> object:
+        return self.processor.detect_document(image.path, rotation=rotation)
 
     def _save_image_edit(self) -> None:
         if self._editing_image is None:
             return
-        self._exit_compare()
+        self._exit_image_compare()
         self._capture_crop_points()
         self._editing_image.recipe = self._edit_recipe.normalized()
         self._editing_image = None
         self.image_viewer.set_edit_mode(False)
-        self._set_edit_locked(False)
-        self._render_preview(self._selected_image.recipe if self._selected_image else ImageEditRecipe())
+        self._set_image_edit_locked(False)
+        self._render_recipe_preview(self._selected_image.recipe if self._selected_image else ImageEditRecipe())
         self.statusBar().showMessage(
             "Đã áp dụng công thức chỉnh ảnh trong phiên thử nghiệm", 4000
         )
@@ -2148,8 +1997,8 @@ class OcrLabWindow(QMainWindow):
         recipe = self._editing_image.recipe
         self._editing_image = None
         self.image_viewer.set_edit_mode(False)
-        self._set_edit_locked(False)
-        self._render_preview(recipe)
+        self._set_image_edit_locked(False)
+        self._render_recipe_preview(recipe)
 
     def _reset_image_edit(self) -> None:
         if self._selected_image is None:
@@ -2167,50 +2016,7 @@ class OcrLabWindow(QMainWindow):
         self._edit_recipe = ImageEditRecipe()
         if self._editing_image is not None:
             self.image_viewer.set_edit_mode(True, self._edit_recipe)
-        self._render_preview(self._edit_recipe)
-
-    def _capture_crop_points(self) -> None:
-        points = self.image_viewer.current_crop_points()
-        if points:
-            self._edit_recipe = replace(self._edit_recipe, crop_points=points)
-
-    def _exit_compare(self) -> None:
-        if not self.image_viewer.compare_button.isChecked():
-            return
-        self.image_viewer.compare_button.blockSignals(True)
-        self.image_viewer.compare_button.setChecked(False)
-        self.image_viewer.compare_button.blockSignals(False)
-
-    def _render_preview(self, recipe: ImageEditRecipe) -> None:
-        image = self._selected_image
-        if image is None:
-            return
-        self._preview_generation += 1
-        generation = self._preview_generation
-
-        def succeeded(result: object) -> None:
-            if (
-                self._selected_image is None
-                or self._selected_image.id != image.id
-                or generation != self._preview_generation
-            ):
-                return
-            self.image_viewer.set_image_data(
-                bytes(result), image.path.name  # type: ignore[arg-type]
-            )
-
-        def failed(message: str) -> None:
-            if generation == self._preview_generation:
-                self.image_viewer.clear()
-                self.statusBar().showMessage(
-                    f"Không thể tạo xem trước: {message}", 6000
-                )
-
-        self._start_background(
-            lambda: self.processor.preview_bytes(image.path, recipe),
-            succeeded,
-            failed,
-        )
+        self._render_recipe_preview(self._edit_recipe)
 
     def _run_ocr(self) -> None:
         if self._selected_image is None or self._ocr_running:
@@ -2234,7 +2040,7 @@ class OcrLabWindow(QMainWindow):
 
         selected_recipe: ImageEditRecipe | None = None
         if self._editing_image is not None:
-            self._exit_compare()
+            self._exit_image_compare()
             self._capture_crop_points()
             selected_recipe = self._edit_recipe.normalized()
 
@@ -2550,15 +2356,9 @@ class OcrLabWindow(QMainWindow):
 
     def _refresh_manual_edit_markers(self) -> None:
         self._manual_edits.clear()
-        if self._raw_ocr_result is None or self._ocr_result is None:
-            return
-        for row_index, row in enumerate(self._ocr_result.rows):
-            if row_index >= len(self._raw_ocr_result.rows):
-                continue
-            original = self._raw_ocr_result.rows[row_index]
-            for key, _label in OCR_TABLE_FIELDS:
-                if str(getattr(row, key)) != str(getattr(original, key)):
-                    self._manual_edits.add((row_index, key))
+        self._manual_edits.update(
+            compute_manual_edits(self._raw_ocr_result, self._ocr_result)
+        )
 
     def _has_ocr_edits(self) -> bool:
         if self._raw_ocr_result is None or self._ocr_result is None:
@@ -2638,7 +2438,7 @@ class OcrLabWindow(QMainWindow):
         self.request_status.style().unpolish(self.request_status)
         self.request_status.style().polish(self.request_status)
 
-    def _set_edit_locked(self, locked: bool) -> None:
+    def _set_image_edit_locked(self, locked: bool) -> None:
         if self._ocr_running:
             return
         self.image_list.setEnabled(not locked)
@@ -2671,39 +2471,9 @@ class OcrLabWindow(QMainWindow):
             not busy and isinstance(current, ApiProfile) and not current.built_in
         )
 
-    def _start_background(
-        self,
-        work: Callable[[], object],
-        succeeded: Callable[[object], None],
-        failed: Callable[[str], None],
-    ) -> None:
-        task = BackgroundTask(work, QApplication.instance())
-        self._background_tasks[task.task_id] = task
-        self._background_callbacks[task.task_id] = (succeeded, failed)
-        task.signals.succeeded.connect(self._background_succeeded)
-        task.signals.failed.connect(self._background_failed)
-        task.signals.finished.connect(self._background_finished)
-        self._thread_pool.start(task)
-
-    def _background_succeeded(self, task_id: str, result: object) -> None:
-        if self._closing:
-            return
-        callbacks = self._background_callbacks.get(task_id)
-        if callbacks is not None:
-            callbacks[0](result)
-
-    def _background_failed(self, task_id: str, message: str) -> None:
-        if self._closing:
-            return
-        callbacks = self._background_callbacks.get(task_id)
-        if callbacks is not None:
-            callbacks[1](message)
-
-    def _background_finished(self, task_id: str) -> None:
-        self._background_callbacks.pop(task_id, None)
-        task = self._background_tasks.pop(task_id, None)
-        if task is not None:
-            task.signals.deleteLater()
+    def _drop_background_results(self) -> bool:
+        # Cờ _closing bật trong closeEvent để chặn callback nền muộn.
+        return self._closing
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         paths = [Path(url.toLocalFile()) for url in event.mimeData().urls()]

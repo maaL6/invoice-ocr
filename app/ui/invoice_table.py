@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QTimer, Qt, Signal
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QContextMenuEvent,
     QKeyEvent,
@@ -50,6 +51,27 @@ class InvoiceColumn:
     title: str
     width: int
     alignment: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft
+
+
+@dataclass(frozen=True, slots=True)
+class RowFeedback:
+    """Trạng thái kiểm tra ngầm hiển thị trực tiếp trên một dòng nhập liệu."""
+
+    level: str
+    tooltip: str
+
+
+@dataclass(slots=True)
+class _TableSnapshot:
+    items: list[InvoiceItem]
+    alias_dirty_item_ids: set[str]
+    match_review_feedback: dict[str, RowFeedback]
+
+
+ROW_FEEDBACK_COLORS = {
+    "warning": "#fff1cc",
+    "error": "#fde2e2",
+}
 
 
 # Các key này là giao diện chung giữa SQLite, bảng nhập liệu và OCR trong tương lai.
@@ -100,16 +122,25 @@ def _format_decimal(value: Decimal) -> str:
 
 class InvoiceTableModel(QAbstractTableModel):
     content_changed = Signal()
+    product_applied = Signal(int, object)
     MINIMUM_ROWS = 18
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.invoice_id = ""
         self._items: list[InvoiceItem] = []
-        self._undo_stack: list[list[InvoiceItem]] = []
-        self._redo_stack: list[list[InvoiceItem]] = []
+        self._row_feedback: dict[str, RowFeedback] = {}
+        # Cảnh báo do hệ thống đã tự áp một kết quả khớp mức trung bình. Khác
+        # cảnh báo đối soát, trạng thái này phải còn sau lượt chạy nền kế tiếp.
+        self._match_review_feedback: dict[str, RowFeedback] = {}
+        self._alias_dirty_item_ids: set[str] = set()
+        # Tăng sau mỗi thay đổi dữ liệu/cấu trúc có thể làm kết quả khớp hoặc
+        # đối soát đang chạy ở nền trở nên lỗi thời.
+        self._revision = 0
+        self._undo_stack: list[_TableSnapshot] = []
+        self._redo_stack: list[_TableSnapshot] = []
         self._batch_depth = 0
-        self._batch_snapshot: list[InvoiceItem] | None = None
+        self._batch_snapshot: _TableSnapshot | None = None
         self.load_items("", [])
 
     def rowCount(self, _parent: QModelIndex = QModelIndex()) -> int:
@@ -126,6 +157,12 @@ class InvoiceTableModel(QAbstractTableModel):
         value = str(index.row() + 1) if column.key == "line_number" else str(getattr(item, column.key))
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             return value
+        feedback = self._combined_feedback(item.id)
+        if role == Qt.ItemDataRole.BackgroundRole and feedback is not None:
+            color = ROW_FEEDBACK_COLORS.get(feedback.level)
+            return QBrush(QColor(color)) if color else None
+        if role == Qt.ItemDataRole.ToolTipRole and feedback is not None:
+            return feedback.tooltip
         if role == Qt.ItemDataRole.TextAlignmentRole:
             vertical = Qt.AlignmentFlag.AlignVCenter
             return int(column.alignment | vertical)
@@ -160,10 +197,25 @@ class InvoiceTableModel(QAbstractTableModel):
         if str(getattr(item, column.key)) == text:
             return False
         self._record_before_change()
-        if column.key == "description" and item.product_id is not None:
+        if column.key in {"description", "product_code", "unit"} and item.product_id is not None:
             item.product_id = None
+        if (
+            item.ocr_source_text.strip()
+            and column.key in {"description", "product_code", "unit"}
+        ):
+            self._alias_dirty_item_ids.add(item.id)
+        had_feedback = self._combined_feedback(item.id) is not None
+        self._row_feedback.pop(item.id, None)
+        if column.key in {"description", "product_code", "unit"}:
+            self._match_review_feedback.pop(item.id, None)
         setattr(item, column.key, text)
         self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+        if had_feedback:
+            self.dataChanged.emit(
+                self.index(index.row(), 0),
+                self.index(index.row(), len(INVOICE_COLUMNS) - 1),
+                [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+            )
 
         if column.key in {"actual_quantity", "unit_price"}:
             self.recalculate_amount(index.row(), clear_when_incomplete=True)
@@ -172,6 +224,7 @@ class InvoiceTableModel(QAbstractTableModel):
             self.beginInsertRows(QModelIndex(), len(self._items), len(self._items))
             self._items.append(self._blank_item(len(self._items) + 1))
             self.endInsertRows()
+        self._revision += 1
         self.content_changed.emit()
         return True
 
@@ -216,6 +269,7 @@ class InvoiceTableModel(QAbstractTableModel):
             self._items.insert(position + offset, self._blank_item(position + offset + 1))
         self._renumber_items()
         self.endInsertRows()
+        self._revision += 1
         self.content_changed.emit()
         return True
 
@@ -226,11 +280,16 @@ class InvoiceTableModel(QAbstractTableModel):
         self._record_before_change()
         self.beginResetModel()
         for row in reversed(valid_rows):
+            removed = self._items[row]
+            self._row_feedback.pop(removed.id, None)
+            self._match_review_feedback.pop(removed.id, None)
+            self._alias_dirty_item_ids.discard(removed.id)
             del self._items[row]
         while len(self._items) < self.MINIMUM_ROWS:
             self._items.append(self._blank_item(len(self._items) + 1))
         self._renumber_items()
         self.endResetModel()
+        self._revision += 1
         self.content_changed.emit()
         return True
 
@@ -238,6 +297,9 @@ class InvoiceTableModel(QAbstractTableModel):
         self.beginResetModel()
         self.invoice_id = invoice_id
         self._items = [replace(item) for item in items]
+        self._row_feedback.clear()
+        self._match_review_feedback.clear()
+        self._alias_dirty_item_ids.clear()
         minimum = max(self.MINIMUM_ROWS, len(self._items) + 1)
         while len(self._items) < minimum:
             self._items.append(self._blank_item(len(self._items) + 1))
@@ -246,6 +308,12 @@ class InvoiceTableModel(QAbstractTableModel):
         self._redo_stack.clear()
         self._batch_depth = 0
         self._batch_snapshot = None
+        self._revision += 1
+
+    @property
+    def revision(self) -> int:
+        """Phiên bản hiện tại của dữ liệu bảng dùng để loại kết quả nền cũ."""
+        return self._revision
 
     def begin_batch(self) -> None:
         if self._batch_depth == 0:
@@ -260,7 +328,7 @@ class InvoiceTableModel(QAbstractTableModel):
             return
         before = self._batch_snapshot
         self._batch_snapshot = None
-        if before is not None and before != self._items:
+        if before is not None and before != self._snapshot():
             self._undo_stack.append(before)
             self._trim_history()
             self._redo_stack.clear()
@@ -286,29 +354,88 @@ class InvoiceTableModel(QAbstractTableModel):
                 result.append(replace(item, line_number=len(result) + 1))
         return result
 
+    def content_rows(self) -> list[tuple[int, InvoiceItem]]:
+        """Snapshot (chỉ số dòng trong bảng, bản sao item) của dòng có nội dung.
+
+        Trả về bản sao để worker nền đọc an toàn trong khi người dùng tiếp
+        tục gõ; chỉ số dòng giữ nguyên vị trí thật trên bảng nhập liệu để
+        kết quả khớp sản phẩm ánh xạ lại đúng dòng.
+        """
+        return [
+            (row, replace(item))
+            for row, item in enumerate(self._items)
+            if item.has_content()
+        ]
+
+    def has_replaceable_content(self) -> bool:
+        """Bảng còn nội dung hoặc lịch sử undo/redo sẽ mất nếu bị thay thế.
+
+        Khác editable_items() (lọc theo has_content): bảng vừa bị người dùng
+        xóa trắng nhưng còn hoàn tác được vẫn được coi là "có dữ liệu" — thay
+        bảng lúc đó sẽ xóa sạch undo stack, dữ liệu đã gõ mất vĩnh viễn.
+        """
+        return (
+            any(item.has_content() for item in self._items)
+            or bool(self._undo_stack)
+            or bool(self._redo_stack)
+        )
+
     def apply_structured_rows(self, rows: list[dict[str, object]]) -> None:
         """Điểm nhận dữ liệu chuẩn hóa từ OCR hoặc import trong tương lai."""
         allowed_keys = {column.key for column in INVOICE_COLUMNS if column.key != "line_number"}
         items: list[InvoiceItem] = []
         for line_number, row in enumerate(rows, start=1):
             values = {key: str(row.get(key, "") or "").strip() for key in allowed_keys}
-            items.append(
-                InvoiceItem(
-                    id=str(uuid4()),
-                    invoice_id=self.invoice_id,
-                    line_number=line_number,
-                    product_id=str(row.get("product_id") or "") or None,
-                    **values,
-                )
+            item = InvoiceItem(
+                id=str(uuid4()),
+                invoice_id=self.invoice_id,
+                line_number=line_number,
+                product_id=str(row.get("product_id") or "") or None,
+                ocr_source_text=str(row.get("ocr_source_text") or "").strip(),
+                **values,
             )
+            if item.product_id is not None:
+                quantity = _decimal_value(item.actual_quantity)
+                unit_price = _decimal_value(item.unit_price, money=True)
+                if quantity is not None and unit_price is not None:
+                    item.amount = _format_decimal(quantity * unit_price)
+            items.append(item)
         self.load_items(self.invoice_id, items)
         self.content_changed.emit()
+
+    def row_for_item(self, reference: InvoiceItem) -> int:
+        """Tìm lại vị trí hiện tại của một dòng theo danh tính (id) của item.
+
+        Chỉ số dòng đã snapshot không tin được: bảng có thể đổi cấu trúc sau
+        đó (xóa/chèn dòng, lưu dồn dòng trống, OCR nạp lại bảng). Trả về -1
+        khi dòng không còn tồn tại hoặc một đầu vào dùng để khớp sản phẩm đã
+        đổi khác snapshot — người gọi phải khớp lại thay vì ghi đè nhầm dòng.
+        """
+        for row, item in enumerate(self._items):
+            if item.id == reference.id:
+                current_match_input = (
+                    item.description,
+                    item.product_code,
+                    item.unit,
+                    item.unit_price,
+                )
+                reference_match_input = (
+                    reference.description,
+                    reference.product_code,
+                    reference.unit,
+                    reference.unit_price,
+                )
+                return row if current_match_input == reference_match_input else -1
+        return -1
 
     def apply_product(self, row: int, product: Product) -> bool:
         if not 0 <= row < len(self._items):
             return False
         self._record_before_change()
         item = self._items[row]
+        had_feedback = self._combined_feedback(item.id) is not None
+        self._row_feedback.pop(item.id, None)
+        self._match_review_feedback.pop(item.id, None)
         item.product_id = product.id
         item.description = product.name
         item.product_code = product.code
@@ -318,10 +445,129 @@ class InvoiceTableModel(QAbstractTableModel):
         first = self.index(row, self.column_for_key("description"))
         last = self.index(row, self.column_for_key("unit_price"))
         self.dataChanged.emit(first, last, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+        if had_feedback:
+            self.dataChanged.emit(
+                self.index(row, 0),
+                self.index(row, len(INVOICE_COLUMNS) - 1),
+                [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+            )
         if row == len(self._items) - 1:
             self.ensure_row_count(len(self._items) + 1)
+        self._revision += 1
         self.content_changed.emit()
+        self.product_applied.emit(row, product)
         return True
+
+    def item_at(self, row: int) -> InvoiceItem | None:
+        if not 0 <= row < len(self._items):
+            return None
+        return replace(self._items[row])
+
+    def apply_background_matches(
+        self,
+        assignments: list[tuple[InvoiceItem, Product, RowFeedback | None]],
+    ) -> int:
+        """Tự điền các dòng chưa có product_id mà không làm mất vị trí đang chọn."""
+        targets: list[tuple[int, Product, RowFeedback | None]] = []
+        for reference, product, review_feedback in assignments:
+            row = self.row_for_item(reference)
+            if row < 0 or self._items[row].product_id is not None:
+                continue
+            targets.append((row, product, review_feedback))
+        if not targets:
+            return 0
+        for row, product, review_feedback in targets:
+            item = self._items[row]
+            item.product_id = product.id
+            item.description = product.name
+            item.product_code = product.code
+            item.unit = product.unit
+            item.unit_price = product.unit_price
+            quantity = _decimal_value(item.actual_quantity)
+            unit_price = _decimal_value(item.unit_price, money=True)
+            if quantity is not None and unit_price is not None:
+                item.amount = _format_decimal(quantity * unit_price)
+            self._row_feedback.pop(item.id, None)
+            if review_feedback is None:
+                self._match_review_feedback.pop(item.id, None)
+            else:
+                self._match_review_feedback[item.id] = review_feedback
+            self.dataChanged.emit(
+                self.index(row, 0),
+                self.index(row, len(INVOICE_COLUMNS) - 1),
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.EditRole,
+                    Qt.ItemDataRole.BackgroundRole,
+                    Qt.ItemDataRole.ToolTipRole,
+                ],
+            )
+        self._revision += 1
+        self.content_changed.emit()
+        return len(targets)
+
+    def set_row_feedback(self, feedback: dict[str, RowFeedback]) -> int:
+        self._row_feedback = dict(feedback)
+        if not self._items or not INVOICE_COLUMNS:
+            return 0
+        self.dataChanged.emit(
+            self.index(0, 0),
+            self.index(len(self._items) - 1, len(INVOICE_COLUMNS) - 1),
+            [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+        )
+        return len(set(self._row_feedback) | set(self._match_review_feedback))
+
+    def clear_all_feedback(self) -> None:
+        self._row_feedback.clear()
+        self._match_review_feedback.clear()
+        if not self._items or not INVOICE_COLUMNS:
+            return
+        self.dataChanged.emit(
+            self.index(0, 0),
+            self.index(len(self._items) - 1, len(INVOICE_COLUMNS) - 1),
+            [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+        )
+
+    def _combined_feedback(self, item_id: str) -> RowFeedback | None:
+        match_feedback = self._match_review_feedback.get(item_id)
+        feedback_items = [
+            feedback
+            for feedback in (
+                match_feedback,
+                self._row_feedback.get(item_id),
+            )
+            if feedback is not None
+        ]
+        if not feedback_items:
+            return None
+        # Một dòng vừa được tự sửa ở mức 50–80 luôn giữ nền vàng "nên xem lại"
+        # như cam kết giao diện; lỗi đối soát đi kèm vẫn nằm đầy đủ trong tooltip.
+        level = (
+            match_feedback.level
+            if match_feedback is not None
+            else feedback_items[0].level
+        )
+        messages = list(
+            dict.fromkeys(
+                line
+                for feedback in feedback_items
+                for line in feedback.tooltip.splitlines()
+                if line
+            )
+        )
+        return RowFeedback(level=level, tooltip="\n".join(messages))
+
+    def alias_learning_candidates(self) -> list[InvoiceItem]:
+        return [
+            replace(item)
+            for item in self._items
+            if item.id in self._alias_dirty_item_ids
+            and item.ocr_source_text.strip()
+            and item.product_id is not None
+        ]
+
+    def mark_alias_learned(self, item_id: str) -> None:
+        self._alias_dirty_item_ids.discard(item_id)
 
     @staticmethod
     def column_for_key(key: str) -> int:
@@ -345,13 +591,21 @@ class InvoiceTableModel(QAbstractTableModel):
         for line_number, item in enumerate(self._items, start=1):
             item.line_number = line_number
 
-    def _snapshot(self) -> list[InvoiceItem]:
-        return [replace(item) for item in self._items]
+    def _snapshot(self) -> _TableSnapshot:
+        return _TableSnapshot(
+            items=[replace(item) for item in self._items],
+            alias_dirty_item_ids=set(self._alias_dirty_item_ids),
+            match_review_feedback=dict(self._match_review_feedback),
+        )
 
-    def _restore_snapshot(self, snapshot: list[InvoiceItem]) -> None:
+    def _restore_snapshot(self, snapshot: _TableSnapshot) -> None:
         self.beginResetModel()
-        self._items = [replace(item) for item in snapshot]
+        self._items = [replace(item) for item in snapshot.items]
+        self._alias_dirty_item_ids = set(snapshot.alias_dirty_item_ids)
+        self._match_review_feedback = dict(snapshot.match_review_feedback)
+        self._row_feedback.clear()
         self.endResetModel()
+        self._revision += 1
         self.content_changed.emit()
 
     def _trim_history(self) -> None:
@@ -1161,6 +1415,12 @@ class InvoiceTableEditor(QFrame):
         title_group.setSpacing(2)
         title_group.addWidget(title)
         title_group.addWidget(hint)
+        self.review_status = QLabel("Tự kiểm tra sau khi nhập")
+        self.review_status.setObjectName("mutedText")
+        self.review_status.setToolTip(
+            "Khớp sản phẩm và đối soát được chạy tự động ở nền."
+        )
+        title_group.addWidget(self.review_status)
         header.addLayout(title_group, 1)
         header.addWidget(lookup_button)
 
@@ -1185,6 +1445,14 @@ class InvoiceTableEditor(QFrame):
     def invoice_items(self) -> list[InvoiceItem]:
         return self.model.editable_items()
 
+    def content_rows(self) -> list[tuple[int, InvoiceItem]]:
+        """Snapshot (chỉ số dòng, bản sao item) cho khớp sản phẩm/đối soát."""
+        return self.model.content_rows()
+
+    def has_replaceable_content(self) -> bool:
+        """Bảng còn dữ liệu hoặc lịch sử hoàn tác sẽ mất nếu bị thay thế."""
+        return self.model.has_replaceable_content()
+
     def focus_first_cell(self) -> None:
         index = self.model.index(0, self.model.column_for_key("description"))
         self.table.setCurrentIndex(index)
@@ -1203,3 +1471,32 @@ class InvoiceTableEditor(QFrame):
             self.table.scrollTo(quantity, QAbstractItemView.ScrollHint.EnsureVisible)
             self.table.setFocus()
         return applied
+
+    def current_item(self) -> InvoiceItem | None:
+        current = self.table.currentIndex()
+        row = current.row() if current.isValid() else 0
+        return self.model.item_at(row)
+
+    def show_review_feedback(
+        self,
+        feedback: dict[str, RowFeedback],
+        *,
+        total: int,
+    ) -> None:
+        warnings = self.model.set_row_feedback(feedback)
+        if total == 0:
+            self.review_status.setText("Chưa có dữ liệu để kiểm tra")
+        elif warnings:
+            self.review_status.setText(f"Đã kiểm tra • {warnings} dòng cần xem lại")
+        else:
+            self.review_status.setText("Đã kiểm tra • Tất cả dòng hợp lệ")
+
+    def set_review_pending(self) -> None:
+        self.review_status.setText("Đang tự kiểm tra…")
+
+    def clear_review_feedback(self) -> None:
+        self.model.clear_all_feedback()
+        self.review_status.setText("Tự kiểm tra sau khi nhập")
+
+    def alias_learning_candidates(self) -> list[InvoiceItem]:
+        return self.model.alias_learning_candidates()

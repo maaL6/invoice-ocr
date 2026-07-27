@@ -4,7 +4,13 @@ from dataclasses import asdict
 from uuid import uuid4
 
 from app.database.connection import Database
-from app.domain.invoice import Invoice, InvoiceImage, InvoiceItem, utc_now
+from app.domain.invoice import (
+    Invoice,
+    InvoiceImage,
+    InvoiceImageOcrPayload,
+    InvoiceItem,
+    utc_now,
+)
 
 
 class InvoiceRepository:
@@ -177,6 +183,71 @@ class InvoiceRepository:
             ).fetchone()
         return self._image_from_row(row) if row else None
 
+    def reset_stale_ocr_processing(self, *, message: str = "") -> int:
+        """Trả ảnh kẹt 'processing' về 'pending' khi mở lại ứng dụng.
+
+        App thoát/crash giữa lúc OCR chạy sẽ để lại ocr_status='processing'
+        mồ côi trong DB; không còn tác vụ nào cập nhật tiếp nên ảnh hiển thị
+        "Đang nhận dạng" vô thời hạn. Gọi hàm này lúc khởi động để đưa các
+        ảnh đó về 'pending' kèm thông điệp giải thích. Trả về số ảnh đã reset.
+        """
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images
+                SET ocr_status = 'pending', ocr_confidence = NULL, ocr_message = ?
+                WHERE ocr_status = 'processing'
+                """,
+                (message,),
+            )
+        return cursor.rowcount
+
+    def save_image_ocr_payload(
+        self,
+        image_id: str,
+        *,
+        original_json: str,
+        raw_response: str = "",
+        source_edit_version: int = 0,
+    ) -> InvoiceImageOcrPayload:
+        """Lưu (upsert) payload OCR gốc của một ảnh hồ sơ."""
+        payload = InvoiceImageOcrPayload(
+            image_id=image_id,
+            original_ocr_json=original_json,
+            raw_response=raw_response,
+            updated_at=utc_now(),
+            source_edit_version=source_edit_version,
+        )
+        with self.database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO invoice_image_ocr(
+                    image_id, original_ocr_json, raw_response, updated_at,
+                    source_edit_version
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(image_id) DO UPDATE SET
+                    original_ocr_json=excluded.original_ocr_json,
+                    raw_response=excluded.raw_response,
+                    updated_at=excluded.updated_at,
+                    source_edit_version=excluded.source_edit_version
+                """,
+                (
+                    payload.image_id,
+                    payload.original_ocr_json,
+                    payload.raw_response,
+                    payload.updated_at,
+                    payload.source_edit_version,
+                ),
+            )
+        return payload
+
+    def get_image_ocr_payload(self, image_id: str) -> InvoiceImageOcrPayload | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM invoice_image_ocr WHERE image_id = ?", (image_id,)
+            ).fetchone()
+        return InvoiceImageOcrPayload(**dict(row)) if row else None
+
     def update_image_assets(
         self,
         image_id: str,
@@ -240,7 +311,8 @@ class InvoiceRepository:
                 UPDATE invoice_images SET
                     processed_relative_path=?, rotation=?, crop_points=?, preset=?,
                     processing_status=?, processing_message=?, edit_version=edit_version + 1,
-                    updated_at=?
+                    updated_at=?, ocr_status='pending', ocr_confidence=NULL,
+                    ocr_message=''
                 WHERE id=?
                 """,
                 (
@@ -256,6 +328,11 @@ class InvoiceRepository:
             )
             if cursor.rowcount != 1:
                 return None
+            # Payload OCR gắn với pixels của edit_version cũ; giữ lại sẽ cho
+            # phép người dùng áp nhầm kết quả sau khi crop/xoay/preset đổi.
+            connection.execute(
+                "DELETE FROM invoice_image_ocr WHERE image_id = ?", (image_id,)
+            )
             row = connection.execute(
                 "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
             ).fetchone()
@@ -294,14 +371,15 @@ class InvoiceRepository:
                     amount=item.amount,
                     notes=item.notes,
                     product_id=item.product_id,
+                    ocr_source_text=item.ocr_source_text,
                 )
                 connection.execute(
                     """
                     INSERT INTO invoice_items(
                         id, invoice_id, line_number, description, product_code, unit,
                         requested_quantity, actual_quantity, unit_price, amount, notes,
-                        product_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        product_id, ocr_source_text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         saved.id,
@@ -316,6 +394,7 @@ class InvoiceRepository:
                         saved.amount,
                         saved.notes,
                         saved.product_id,
+                        saved.ocr_source_text,
                     ),
                 )
                 saved_items.append(saved)

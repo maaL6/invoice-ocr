@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.ocr_lab.models import (
+from app.ocr.models import (
     DEFAULT_TABLE_PROMPT,
     OCR_TABLE_SCHEMA_VERSION,
     ApiProfile,

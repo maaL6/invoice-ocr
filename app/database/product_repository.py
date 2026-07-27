@@ -9,6 +9,11 @@ from uuid import uuid4
 
 from app.database.connection import Database
 from app.domain.invoice import utc_now
+from app.domain.product_alias import (
+    ProductAliasImportResult,
+    ProductAliasImportRow,
+    ProductAliasRecord,
+)
 from app.domain.product import (
     Product,
     ProductImportResult,
@@ -256,9 +261,14 @@ class ProductRepository:
             if product_exists is None:
                 raise ValueError("Sản phẩm được chọn không còn trong danh mục.")
             # Một cách viết OCR chỉ được học về một sản phẩm. Khi người dùng sửa
-            # lựa chọn, ánh xạ mới phải thay thế quyết định cũ thay vì tạo mơ hồ.
+            # lựa chọn, ánh xạ học cũ phải được thay thế. Alias canonical là tên
+            # gốc của sản phẩm nên không được xóa; matcher sẽ dùng quy cách/ngữ
+            # cảnh để xử lý trường hợp chuỗi OCR trùng một tên canonical khác.
             connection.execute(
-                "DELETE FROM product_aliases WHERE normalized_alias = ? AND product_id <> ?",
+                """
+                DELETE FROM product_aliases
+                WHERE normalized_alias = ? AND product_id <> ? AND source <> 'canonical'
+                """,
                 (normalized, product_id),
             )
             connection.execute(
@@ -275,16 +285,215 @@ class ProductRepository:
                 (str(uuid4()), product_id, alias_text.strip(), normalized, source, confidence, utc_now()),
             )
 
+    def list_exportable_aliases(self) -> list[ProductAliasRecord]:
+        """Chỉ xuất alias đã học/nhập; tên canonical thuộc danh mục sản phẩm."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT a.alias_text, a.normalized_alias, a.product_id, a.source,
+                    p.code AS product_code, p.name AS product_name
+                FROM product_aliases a
+                JOIN products p ON p.id = a.product_id
+                WHERE a.source <> 'canonical' AND p.active = 1
+                ORDER BY p.code COLLATE NOCASE, a.normalized_alias
+                """
+            ).fetchall()
+        return [ProductAliasRecord(**dict(row)) for row in rows]
+
+    def active_products_by_code(self) -> dict[str, Product]:
+        """Ánh xạ mã sản phẩm không phân biệt hoa/thường phục vụ nhập alias."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM products
+                WHERE active = 1
+                ORDER BY code COLLATE NOCASE
+                """
+            ).fetchall()
+        products = [self._from_row(row) for row in rows]
+        return {product.code.strip().casefold(): product for product in products}
+
+    def alias_owners(
+        self, normalized_aliases: set[str]
+    ) -> dict[str, ProductAliasRecord]:
+        """Chủ sở hữu hiện tại của các alias không phải canonical."""
+        if not normalized_aliases:
+            return {}
+        placeholders = ",".join("?" for _ in normalized_aliases)
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT a.alias_text, a.normalized_alias, a.product_id, a.source,
+                    p.code AS product_code, p.name AS product_name
+                FROM product_aliases a
+                JOIN products p ON p.id = a.product_id
+                WHERE a.source <> 'canonical' AND p.active = 1
+                    AND a.normalized_alias IN ({placeholders})
+                ORDER BY CASE WHEN a.source = 'ocr_confirmed' THEN 0 ELSE 1 END,
+                    a.created_at DESC
+                """,
+                tuple(sorted(normalized_aliases)),
+            ).fetchall()
+        owners: dict[str, ProductAliasRecord] = {}
+        for row in rows:
+            record = ProductAliasRecord(**dict(row))
+            owners.setdefault(record.normalized_alias, record)
+        return owners
+
+    def import_aliases(
+        self, rows: tuple[ProductAliasImportRow, ...] | list[ProductAliasImportRow]
+    ) -> ProductAliasImportResult:
+        """Nhập alias trong một transaction và chuyển ánh xạ cũ khi cần."""
+        created = updated = unchanged = reassigned = 0
+        now = utc_now()
+        with self.database.connect() as connection:
+            for imported in rows:
+                product_exists = connection.execute(
+                    "SELECT 1 FROM products WHERE id = ? AND active = 1",
+                    (imported.product_id,),
+                ).fetchone()
+                if product_exists is None:
+                    raise ValueError(
+                        f"Sản phẩm {imported.product_code} không còn trong danh mục."
+                    )
+                existing_rows = connection.execute(
+                    """
+                    SELECT product_id, alias_text, source, confidence
+                    FROM product_aliases
+                    WHERE normalized_alias = ?
+                    """,
+                    (imported.normalized_alias,),
+                ).fetchall()
+                target = next(
+                    (
+                        row
+                        for row in existing_rows
+                        if str(row["product_id"]) == imported.product_id
+                    ),
+                    None,
+                )
+                other_noncanonical = [
+                    row
+                    for row in existing_rows
+                    if str(row["product_id"]) != imported.product_id
+                    and str(row["source"]) != "canonical"
+                ]
+                if other_noncanonical:
+                    connection.execute(
+                        """
+                        DELETE FROM product_aliases
+                        WHERE normalized_alias = ? AND product_id <> ?
+                            AND source <> 'canonical'
+                        """,
+                        (imported.normalized_alias, imported.product_id),
+                    )
+
+                if target is not None and str(target["source"]) == "canonical":
+                    # Alias trùng chính tên chuẩn của sản phẩm: không biến bản ghi
+                    # canonical thành alias nhập, nhưng vẫn dọn ánh xạ cũ nơi khác.
+                    if other_noncanonical:
+                        reassigned += 1
+                    else:
+                        unchanged += 1
+                    continue
+
+                if target is None:
+                    connection.execute(
+                        """
+                        INSERT INTO product_aliases(
+                            id, product_id, alias_text, normalized_alias,
+                            source, confidence, created_at
+                        ) VALUES (?, ?, ?, ?, 'ocr_confirmed', 1.0, ?)
+                        """,
+                        (
+                            str(uuid4()),
+                            imported.product_id,
+                            imported.alias_text,
+                            imported.normalized_alias,
+                            now,
+                        ),
+                    )
+                    if other_noncanonical:
+                        reassigned += 1
+                    else:
+                        created += 1
+                    continue
+
+                is_unchanged = (
+                    str(target["alias_text"]) == imported.alias_text
+                    and str(target["source"]) == "ocr_confirmed"
+                    and float(target["confidence"]) == 1.0
+                )
+                if not is_unchanged:
+                    connection.execute(
+                        """
+                        UPDATE product_aliases
+                        SET alias_text = ?, source = 'ocr_confirmed',
+                            confidence = 1.0, created_at = ?
+                        WHERE product_id = ? AND normalized_alias = ?
+                        """,
+                        (
+                            imported.alias_text,
+                            now,
+                            imported.product_id,
+                            imported.normalized_alias,
+                        ),
+                    )
+                if other_noncanonical:
+                    reassigned += 1
+                elif is_unchanged:
+                    unchanged += 1
+                else:
+                    updated += 1
+        return ProductAliasImportResult(created, updated, unchanged, reassigned)
+
+    def product_for_exact_alias(self, alias_text: str) -> Product | None:
+        """Trả sản phẩm đang sở hữu chính xác alias chuẩn hóa, nếu có."""
+        normalized = normalize_product_text(alias_text)
+        if not normalized:
+            return None
+        with self.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT p.*
+                FROM product_aliases a
+                JOIN products p ON p.id = a.product_id
+                WHERE a.normalized_alias = ? AND a.source <> 'canonical'
+                    AND p.active = 1
+                ORDER BY CASE WHEN a.source = 'ocr_confirmed' THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                (normalized,),
+            ).fetchone()
+            if row is None:
+                row = connection.execute(
+                    """
+                    SELECT * FROM products
+                    WHERE normalized_name = ? AND active = 1
+                    ORDER BY name COLLATE NOCASE
+                    LIMIT 1
+                    """,
+                    (normalized,),
+                ).fetchone()
+        return Product(**dict(row)) if row is not None else None
+
     def list_matching_catalog(self) -> list[tuple[Product, str, str, str]]:
         """Nạp một snapshot sản phẩm + alias để engine giữ cache trong RAM."""
         with self.database.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT p.*, a.alias_text, a.normalized_alias, a.source AS alias_source
+                SELECT p.*, p.name AS alias_text,
+                    p.normalized_name AS normalized_alias,
+                    'canonical' AS alias_source
+                FROM products p
+                WHERE p.active = 1
+                UNION ALL
+                SELECT p.*, a.alias_text, a.normalized_alias,
+                    a.source AS alias_source
                 FROM products p
                 JOIN product_aliases a ON a.product_id = p.id
-                WHERE p.active = 1
-                ORDER BY p.name COLLATE NOCASE, p.unit_price, a.normalized_alias
+                WHERE p.active = 1 AND a.source <> 'canonical'
+                ORDER BY name COLLATE NOCASE, unit_price, normalized_alias
                 """
             ).fetchall()
         catalog: list[tuple[Product, str, str, str]] = []
