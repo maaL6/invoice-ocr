@@ -250,14 +250,55 @@ class ProductRepository:
         if not normalized:
             return
         with self.database.connect() as connection:
+            product_exists = connection.execute(
+                "SELECT 1 FROM products WHERE id = ? AND active = 1", (product_id,)
+            ).fetchone()
+            if product_exists is None:
+                raise ValueError("Sản phẩm được chọn không còn trong danh mục.")
+            # Một cách viết OCR chỉ được học về một sản phẩm. Khi người dùng sửa
+            # lựa chọn, ánh xạ mới phải thay thế quyết định cũ thay vì tạo mơ hồ.
+            connection.execute(
+                "DELETE FROM product_aliases WHERE normalized_alias = ? AND product_id <> ?",
+                (normalized, product_id),
+            )
             connection.execute(
                 """
-                INSERT OR IGNORE INTO product_aliases(
+                INSERT INTO product_aliases(
                     id, product_id, alias_text, normalized_alias, source, confidence, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(product_id, normalized_alias) DO UPDATE SET
+                    alias_text=excluded.alias_text,
+                    source=excluded.source,
+                    confidence=excluded.confidence,
+                    created_at=excluded.created_at
                 """,
                 (str(uuid4()), product_id, alias_text.strip(), normalized, source, confidence, utc_now()),
             )
+
+    def list_matching_catalog(self) -> list[tuple[Product, str, str, str]]:
+        """Nạp một snapshot sản phẩm + alias để engine giữ cache trong RAM."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT p.*, a.alias_text, a.normalized_alias, a.source AS alias_source
+                FROM products p
+                JOIN product_aliases a ON a.product_id = p.id
+                WHERE p.active = 1
+                ORDER BY p.name COLLATE NOCASE, p.unit_price, a.normalized_alias
+                """
+            ).fetchall()
+        catalog: list[tuple[Product, str, str, str]] = []
+        for row in rows:
+            product_values = {key: row[key] for key in Product.__dataclass_fields__}
+            catalog.append(
+                (
+                    Product(**product_values),
+                    str(row["alias_text"]),
+                    str(row["normalized_alias"]),
+                    str(row["alias_source"]),
+                )
+            )
+        return catalog
 
     def match_ocr_name(
         self, text: str, *, limit: int = 5, minimum_score: float = 0.45

@@ -21,6 +21,7 @@ ENV/
 # Packaging and build output
 build/
 dist/
+node_modules/
 *.egg-info/
 .eggs/
 *.egg
@@ -41,6 +42,22 @@ test-results/
 *.db-shm
 *.db-wal
 *.db-journal
+
+# Environment variables, credentials and local agent state
+.env
+.env.*
+!.env.example
+secrets.*
+credentials.*
+.codex/
+.agents/
+
+# Private invoice sources and generated exports
+/outputs/
+/data/*
+!/data/template xuất kho.xls
+*.heic
+*.heif
 
 # Logs and temporary files
 *.log

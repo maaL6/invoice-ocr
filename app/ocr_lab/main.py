@@ -7,8 +7,11 @@ from pathlib import Path
 from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from app.database.connection import Database
+from app.database.product_repository import ProductRepository
 from app.ocr_lab.main_window import OcrLabWindow
 from app.ocr_lab.profile_store import ApiProfileStore
+from app.ocr_lab.session_store import OcrSessionStore
 
 
 def resolve_ocr_lab_data_dir() -> Path:
@@ -31,7 +34,13 @@ def load_stylesheet(app: QApplication) -> None:
 def create_ocr_lab_window(data_dir: Path | None = None) -> OcrLabWindow:
     resolved_dir = data_dir or resolve_ocr_lab_data_dir()
     resolved_dir.mkdir(parents=True, exist_ok=True)
-    return OcrLabWindow(ApiProfileStore(resolved_dir / "api_profiles.json"))
+    database = Database(resolved_dir / "ocr_lab.sqlite3")
+    database.initialize()
+    return OcrLabWindow(
+        ApiProfileStore(resolved_dir / "api_profiles.json"),
+        product_repository=ProductRepository(database),
+        session_store=OcrSessionStore(database),
+    )
 
 
 def main() -> int:

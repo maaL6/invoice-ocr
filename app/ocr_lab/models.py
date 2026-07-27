@@ -135,6 +135,8 @@ Trả về duy nhất một JSON object, không kèm Markdown hay giải thích:
 
 Quy tắc:
 - Mỗi dòng viết tay trong bảng là một phần tử rows.
+- Bỏ qua ngày lập phiếu, họ tên, bộ phận, địa chỉ và lý do xuất kho ở phần đầu ảnh.
+- Chỉ tập trung nhận dạng bảng sản phẩm để giảm thời gian xử lý; người dùng sẽ nhập Ghi chú riêng.
 - Không đoán nội dung. Ô không đọc được hoặc không có dữ liệu phải là chuỗi rỗng.
 - Giữ số lượng, đơn giá và thành tiền dưới dạng chuỗi đúng như nhìn thấy.
 - line_number là số thứ tự nguyên; nếu không đọc được thì dùng thứ tự dòng từ trên xuống.
@@ -163,6 +165,7 @@ class OcrTableResult:
     status: str
     rows: tuple[OcrTableRow, ...] = ()
     warnings: tuple[str, ...] = ()
+    document_date: str = ""
     raw_text: str = ""
     schema_version: str = OCR_TABLE_SCHEMA_VERSION
 
@@ -360,6 +363,7 @@ def normalize_ocr_payload(payload: Any, response_path: str = "") -> OcrTableResu
         status=status,
         rows=tuple(normalized_rows),
         warnings=tuple(dict.fromkeys(warnings)),
+        document_date="",
         raw_text=raw_text,
     )
 
