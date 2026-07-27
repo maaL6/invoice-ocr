@@ -81,6 +81,7 @@ class InvoiceRepositoryTest(unittest.TestCase):
             InvoiceItem(
                 id="item-1",
                 invoice_id=invoice.id,
+                image_id="",
                 line_number=1,
                 description="Bu lông M8",
                 product_code="BL-M8",

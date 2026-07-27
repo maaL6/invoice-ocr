@@ -81,6 +81,7 @@ class InvoiceItem:
 
     id: str
     invoice_id: str
+    image_id: str
     line_number: int
     description: str = ""
     product_code: str = ""

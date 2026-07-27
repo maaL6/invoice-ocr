@@ -338,29 +338,46 @@ class InvoiceRepository:
             ).fetchone()
         return self._image_from_row(row) if row else None
 
-    def list_items(self, invoice_id: str) -> list[InvoiceItem]:
+    def list_items(self, invoice_id: str, image_id: str | None = None) -> list[InvoiceItem]:
         with self.database.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT * FROM invoice_items
-                WHERE invoice_id = ?
-                ORDER BY line_number
-                """,
-                (invoice_id,),
-            ).fetchall()
+            if image_id:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM invoice_items
+                    WHERE invoice_id = ? AND image_id = ?
+                    ORDER BY line_number
+                    """,
+                    (invoice_id, image_id),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM invoice_items
+                    WHERE invoice_id = ?
+                    ORDER BY line_number
+                    """,
+                    (invoice_id,),
+                ).fetchall()
         return [self._item_from_row(row) for row in rows]
 
-    def replace_items(self, invoice_id: str, items: list[InvoiceItem]) -> list[InvoiceItem]:
+    def replace_items(self, invoice_id: str, items: list[InvoiceItem], image_id: str = "") -> list[InvoiceItem]:
         """Lưu ảnh chụp hiện tại của bảng trong một transaction."""
         saved_items: list[InvoiceItem] = []
         with self.database.connect() as connection:
-            connection.execute("DELETE FROM invoice_items WHERE invoice_id = ?", (invoice_id,))
+            if image_id:
+                connection.execute(
+                    "DELETE FROM invoice_items WHERE invoice_id = ? AND image_id = ?",
+                    (invoice_id, image_id),
+                )
+            else:
+                connection.execute("DELETE FROM invoice_items WHERE invoice_id = ?", (invoice_id,))
             for line_number, item in enumerate(items, start=1):
                 if not item.has_content():
                     continue
                 saved = InvoiceItem(
                     id=item.id or str(uuid4()),
                     invoice_id=invoice_id,
+                    image_id=image_id or item.image_id,
                     line_number=line_number,
                     description=item.description,
                     product_code=item.product_code,
@@ -376,14 +393,15 @@ class InvoiceRepository:
                 connection.execute(
                     """
                     INSERT INTO invoice_items(
-                        id, invoice_id, line_number, description, product_code, unit,
+                        id, invoice_id, image_id, line_number, description, product_code, unit,
                         requested_quantity, actual_quantity, unit_price, amount, notes,
                         product_id, ocr_source_text
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         saved.id,
                         saved.invoice_id,
+                        saved.image_id,
                         saved.line_number,
                         saved.description,
                         saved.product_code,

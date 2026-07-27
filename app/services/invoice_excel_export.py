@@ -366,13 +366,12 @@ def normalize_tax_id(value: str) -> str:
 
 
 def parse_document_date(value: str) -> datetime | None:
-    match = re.fullmatch(r"\s*(\d{1,2})[./-](\d{1,2})[./-](\d{4})\s*", value)
-    if not match:
-        return None
-    try:
-        return datetime(int(match.group(3)), int(match.group(2)), int(match.group(1)))
-    except ValueError:
-        return None
+    for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d %m %Y"):
+        try:
+            return datetime.strptime(value.strip(), fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def normalize_document_date(value: str) -> str:

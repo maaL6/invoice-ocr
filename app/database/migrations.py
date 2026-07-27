@@ -230,6 +230,10 @@ MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE invoice_items
         ADD COLUMN ocr_source_text TEXT NOT NULL DEFAULT '';
     """,
+    """
+    ALTER TABLE invoice_items ADD COLUMN image_id TEXT NOT NULL DEFAULT '';
+    CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
+    """,
 )
 
 

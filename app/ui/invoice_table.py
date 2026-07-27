@@ -128,6 +128,7 @@ class InvoiceTableModel(QAbstractTableModel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.invoice_id = ""
+        self.image_id = ""
         self._items: list[InvoiceItem] = []
         self._row_feedback: dict[str, RowFeedback] = {}
         # Cảnh báo do hệ thống đã tự áp một kết quả khớp mức trung bình. Khác
@@ -259,6 +260,31 @@ class InvoiceTableModel(QAbstractTableModel):
             self._items.append(self._blank_item(len(self._items) + 1))
         self.endInsertRows()
 
+    def duplicate_row(self, source_row: int) -> int | None:
+        if not 0 <= source_row < len(self._items):
+            return None
+        source = self._items[source_row]
+        if not source.has_content():
+            return None
+        self._record_before_change()
+        insert_position = source_row + 1
+        new_item = self._blank_item(insert_position + 1)
+        new_item.description = source.description
+        new_item.product_code = source.product_code
+        new_item.unit = source.unit
+        new_item.requested_quantity = source.requested_quantity
+        new_item.actual_quantity = source.actual_quantity
+        new_item.unit_price = source.unit_price
+        new_item.amount = source.amount
+        new_item.notes = source.notes
+        new_item.product_id = source.product_id
+        self.beginInsertRows(QModelIndex(), insert_position, insert_position)
+        self._items.insert(insert_position, new_item)
+        self._renumber_items()
+        self.endInsertRows()
+        self.content_changed.emit()
+        return insert_position
+
     def insert_blank_rows(self, position: int, count: int = 1) -> bool:
         if count <= 0:
             return False
@@ -293,9 +319,10 @@ class InvoiceTableModel(QAbstractTableModel):
         self.content_changed.emit()
         return True
 
-    def load_items(self, invoice_id: str, items: list[InvoiceItem]) -> None:
+    def load_items(self, invoice_id: str, items: list[InvoiceItem], image_id: str = "") -> None:
         self.beginResetModel()
         self.invoice_id = invoice_id
+        self.image_id = image_id
         self._items = [replace(item) for item in items]
         self._row_feedback.clear()
         self._match_review_feedback.clear()
@@ -389,6 +416,7 @@ class InvoiceTableModel(QAbstractTableModel):
             item = InvoiceItem(
                 id=str(uuid4()),
                 invoice_id=self.invoice_id,
+                image_id=self.image_id,
                 line_number=line_number,
                 product_id=str(row.get("product_id") or "") or None,
                 ocr_source_text=str(row.get("ocr_source_text") or "").strip(),
@@ -577,6 +605,7 @@ class InvoiceTableModel(QAbstractTableModel):
         return InvoiceItem(
             id=str(uuid4()),
             invoice_id=self.invoice_id,
+            image_id=self.image_id,
             line_number=line_number,
         )
 
@@ -1219,7 +1248,30 @@ class InvoiceTableView(QTableView):
                 self.setCurrentIndex(target)
                 self.scrollTo(target, QAbstractItemView.ScrollHint.EnsureVisible)
             return
+        if event.key() == Qt.Key.Key_Insert:
+            current = self.currentIndex()
+            insert_row = current.row() if current.isValid() else 0
+            self._insert_row_at(insert_row)
+            event.accept()
+            return
+        if event.matches(QKeySequence("Ctrl+D")):
+            self._duplicate_current_row()
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+    def _duplicate_current_row(self) -> None:
+        model = self.model()
+        current = self.currentIndex()
+        if model is None or not current.isValid():
+            return
+        if not hasattr(model, "duplicate_row"):
+            return
+        new_row = model.duplicate_row(current.row())  # type: ignore[attr-defined]
+        if new_row is not None:
+            target = model.index(new_row, current.column())
+            self.setCurrentIndex(target)
+            self.scrollTo(target, QAbstractItemView.ScrollHint.EnsureVisible)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         index = self.indexAt(event.position().toPoint())
@@ -1438,9 +1490,11 @@ class InvoiceTableEditor(QFrame):
         layout.addWidget(self.table, 1)
         self.setEnabled(False)
 
-    def set_invoice_items(self, invoice_id: str | None, items: list[InvoiceItem]) -> None:
+    def set_invoice_items(
+        self, invoice_id: str | None, items: list[InvoiceItem], image_id: str = ""
+    ) -> None:
         self.setEnabled(invoice_id is not None)
-        self.model.load_items(invoice_id or "", items)
+        self.model.load_items(invoice_id or "", items, image_id=image_id)
 
     def invoice_items(self) -> list[InvoiceItem]:
         return self.model.editable_items()

@@ -42,6 +42,13 @@ from app.services.invoice_business_engine import (
     InvoiceAuditResult,
     InvoiceBusinessEngine,
 )
+from app.services.invoice_excel_export import (
+    InvoiceExcelExportService,
+    InvoiceExportMetadata,
+    InvoiceExportRow,
+    export_stt_values,
+    next_available_export_path,
+)
 from app.services.product_matcher import (
     MATCH_OK,
     MATCH_UNKNOWN,
@@ -55,6 +62,8 @@ from app.ui.image_viewer import ImageViewer, OCR_STATUS_LABELS
 from app.ui.invoice_editor import InvoiceEditor
 from app.ui.invoice_table import InvoiceTableEditor, RowFeedback
 from app.ui.ocr_config_dialog import OcrConfigDialog
+from app.ui.batch_ocr_dialog import BatchOcrDialog
+from app.ui.history_dialog import HistoryDialog
 from app.ui.product_catalog import ProductCatalogDialog
 
 
@@ -123,6 +132,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.dirty = False
         self._changing_selection = False
         self._selected_image: InvoiceImage | None = None
+        self._active_image_id: str = ""
         self._editing_image: InvoiceImage | None = None
         self._edit_recipe = ImageEditRecipe()
         self._init_background_dispatch()
@@ -314,6 +324,22 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.catalog_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
         self.catalog_action.triggered.connect(self._open_product_catalog)
 
+        self.export_action = QAction(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton),
+            "Xuất Excel…",
+            self,
+        )
+        self.export_action.setShortcut(QKeySequence("Ctrl+E"))
+        self.export_action.triggered.connect(self._export_current)
+
+        self.history_action = QAction("Lịch sử hồ sơ…", self)
+        self.history_action.setShortcut(QKeySequence("Ctrl+H"))
+        self.history_action.triggered.connect(self._open_history)
+
+        self.batch_ocr_action = QAction("OCR & Xuất hàng loạt…", self)
+        self.batch_ocr_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.batch_ocr_action.triggered.connect(self._open_batch_ocr)
+
         self.ocr_config_action = QAction("Cấu hình OCR…", self)
         self.ocr_config_action.triggered.connect(self._configure_ocr)
 
@@ -335,7 +361,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         toolbar.addAction(self.catalog_action)
         toolbar.addSeparator()
         toolbar.addAction(self.save_action)
+        toolbar.addAction(self.export_action)
         toolbar.addAction(self.delete_action)
+        toolbar.addSeparator()
+        toolbar.addAction(self.history_action)
+        toolbar.addAction(self.batch_ocr_action)
         self.addToolBar(toolbar)
 
     def _build_menu(self) -> None:
@@ -346,7 +376,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         file_menu.addAction(self.catalog_action)
         file_menu.addSeparator()
         file_menu.addAction(self.save_action)
+        file_menu.addAction(self.export_action)
         file_menu.addAction(self.delete_action)
+        file_menu.addSeparator()
+        file_menu.addAction(self.history_action)
+        file_menu.addAction(self.batch_ocr_action)
         file_menu.addSeparator()
         file_menu.addAction(self.exit_action)
 
@@ -678,7 +712,25 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return
         self.current_invoice = invoice
         self.invoice_info.set_invoice(invoice)
-        self.editor.set_invoice_items(invoice.id, self.repository.list_items(invoice.id))
+        images = self.repository.list_images(invoice_id)
+        first_image = images[0] if images else None
+        self._active_image_id = first_image.id if first_image else ""
+        # Thử nạp dòng cho ảnh đang chọn; nếu chưa có (hồ sơ cũ trước migration)
+        # thì dùng dòng legacy (image_id = '') làm dự phòng.
+        image_items = (
+            self.repository.list_items(invoice_id, image_id=self._active_image_id)
+            if first_image
+            else []
+        )
+        if not image_items and first_image:
+            legacy_items = self.repository.list_items(invoice_id, image_id="")
+            if legacy_items:
+                image_items = legacy_items
+        self.editor.set_invoice_items(
+            invoice.id,
+            image_items,
+            image_id=self._active_image_id,
+        )
         # Bảng được nạp lại: kết quả OCR đã áp trước đó không còn trong bảng.
         self._ocr_applied_images.clear()
         # Hồ sơ khác: xóa ngay kết quả kiểm tra cũ rồi hẹn giờ khớp lại.
@@ -697,13 +749,17 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         try:
             self.current_invoice = self.repository.save(self.invoice_info.invoice_value())
             saved_items = self.repository.replace_items(
-                self.current_invoice.id, self.editor.invoice_items()
+                self.current_invoice.id,
+                self.editor.invoice_items(),
+                image_id=self._active_image_id,
             )
         except Exception as error:
             QMessageBox.critical(self, "Không thể lưu", str(error))
             return False
         self.invoice_info.set_invoice(self.current_invoice)
-        self.editor.set_invoice_items(self.current_invoice.id, saved_items)
+        self.editor.set_invoice_items(
+            self.current_invoice.id, saved_items, image_id=self._active_image_id
+        )
         for candidate in alias_candidates:
             if candidate.product_id is None:
                 continue
@@ -832,6 +888,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return
         self._selected_image = image
         self._show_selected_image(image)
+        if self.current_invoice and image.id != self._active_image_id:
+            self._active_image_id = image.id
+            self.editor.set_invoice_items(
+                self.current_invoice.id,
+                self.repository.list_items(self.current_invoice.id, image_id=image.id),
+            )
+            self._schedule_review_refresh()
+        # Làm mới review feedback để đảm bảo dữ liệu còn chính xác khi
+        # người dùng chuyển ảnh giữa các lần OCR.
+        self._schedule_review_refresh()
 
     def _show_selected_image(self, image: InvoiceImage) -> None:
         try:
@@ -1013,6 +1079,97 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._ocr_config = config
         self.statusBar().showMessage("Đã lưu cấu hình OCR", 3000)
         return True
+
+    def _get_template_path(self) -> Path | None:
+        """Đường dẫn tới file template Excel; None nếu không tìm thấy."""
+        candidates = [
+            self.data_dir / "template xuất kho.xls",
+            Path(__file__).parents[1] / "data" / "template xuất kho.xls",
+            Path(__file__).parents[2] / "data" / "template xuất kho.xls",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate.resolve()
+        return None
+
+    def _export_current(self) -> None:
+        invoice = self.current_invoice
+        if invoice is None:
+            QMessageBox.information(self, "Chưa có hồ sơ", "Hãy tạo hoặc mở hồ sơ trước khi xuất.")
+            return
+        if not self.editor.content_rows():
+            QMessageBox.information(self, "Bảng trống", "Hãy nhập dữ liệu vào bảng trước khi xuất.")
+            return
+        template = self._get_template_path()
+        if template is None:
+            QMessageBox.warning(
+                self,
+                "Thiếu template",
+                "Không tìm thấy file template Excel. Đặt file 'template xuất kho.xls' trong thư mục data/.",
+            )
+            return
+        meta = self.invoice_info.get_metadata()
+        metadata = InvoiceExportMetadata(
+            company_name=meta.get("company_name", ""),
+            company_address=meta.get("address", ""),
+            tax_id=meta.get("tax_code", ""),
+            created_date=meta.get("created_date", ""),
+        )
+        rows: list[InvoiceExportRow] = []
+        for _line, item in self.editor.content_rows():
+            rows.append(
+                InvoiceExportRow(
+                    document_date=meta.get("created_date", ""),
+                    product_name=item.description,
+                    unit=item.unit,
+                    quantity=float(item.actual_quantity or item.requested_quantity or 0),
+                    unit_price=float(item.unit_price or 0),
+                    amount=float(item.amount or 0),
+                    note=item.notes,
+                )
+            )
+        suggested = next_available_export_path(
+            self.data_dir / f"{invoice.document_number or 'hoa_don'}.xlsx"
+        )
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Xuất Excel",
+            str(suggested),
+            "Excel files (*.xlsx *.xls);;All files (*.*)",
+        )
+        if not output_path:
+            return
+        try:
+            service = InvoiceExcelExportService()
+            service.export(template, output_path, rows, metadata)
+            self.statusBar().showMessage(f"Đã xuất tệp: {output_path}", 5000)
+        except Exception as error:
+            QMessageBox.critical(self, "Lỗi xuất Excel", str(error))
+
+    def _open_history(self) -> None:
+        dialog = HistoryDialog(self.repository, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        invoice_id = dialog.selected_invoice_id()
+        if invoice_id is not None and self._can_leave_current():
+            self._load_invoice(invoice_id)
+
+    def _open_batch_ocr(self) -> None:
+        if self.current_invoice is not None and self.dirty and not self._save_current():
+            return
+        dialog = BatchOcrDialog(
+            repository=self.repository,
+            product_repository=self.product_repository,
+            business_engine=InvoiceBusinessEngine(),
+            product_matcher=ProductMatcher(self.product_repository),
+            excel_service=InvoiceExcelExportService(),
+            image_service=self.image_service,
+            template_path=self._get_template_path(),
+            ocr_api_client=OcrApiClient(),
+            ocr_config=self._ocr_config,
+            parent=self,
+        )
+        dialog.exec()
 
     def _request_ocr(self) -> None:
         image = self._selected_image
@@ -1251,6 +1408,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 )
                 return
         rows, matched_count = self._matched_ocr_rows(result)
+        if image.id != self._active_image_id:
+            self._active_image_id = image.id
+            self.editor.model.image_id = image.id
         self.editor.apply_ocr_rows(rows)
         self._mark_dirty()
         # Kết quả đã thật sự vào bảng: khi lưu hồ sơ mới được phép 'confirmed'.

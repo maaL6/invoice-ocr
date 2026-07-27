@@ -82,7 +82,7 @@ class WindowsCredentialStore:
                 "Type": win32cred.CRED_TYPE_GENERIC,  # type: ignore[attr-defined]
                 "TargetName": self.target_name,
                 "UserName": "InvoiceManager",
-                "CredentialBlob": value.encode("utf-8"),
+                "CredentialBlob": value,
                 "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,  # type: ignore[attr-defined]
             },
             0,
