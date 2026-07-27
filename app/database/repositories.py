@@ -377,7 +377,7 @@ class InvoiceRepository:
                 saved = InvoiceItem(
                     id=item.id or str(uuid4()),
                     invoice_id=invoice_id,
-                    image_id=image_id or item.image_id,
+                    image_id=item.image_id,
                     line_number=line_number,
                     description=item.description,
                     product_code=item.product_code,

@@ -146,6 +146,7 @@ class InvoiceExcelExportService:
                 if isinstance(stt_value, str):
                     sheet.Cells(target_row, 1).NumberFormat = "@"
                     sheet.Cells(target_row, 1).Value = stt_value
+                    sheet.Cells(target_row, 7).Value = export_metadata.company_name
                 elif isinstance(stt_value, int):
                     sheet.Cells(target_row, 1).NumberFormat = "0"
                     sheet.Cells(target_row, 1).Value = stt_value
@@ -157,8 +158,6 @@ class InvoiceExcelExportService:
                     sheet.Cells(target_row, 6).Formula = f"=D{target_row}*E{target_row}"
                 else:
                     sheet.Cells(target_row, 6).Value = decimal_json(row.amount)
-                if row.note:
-                    sheet.Cells(target_row, 7).Value = row.note
 
             excel.CutCopyMode = False
             subtotal_row, vat_row, grand_total_row = self._find_summary_rows(

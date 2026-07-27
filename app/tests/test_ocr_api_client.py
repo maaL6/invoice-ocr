@@ -10,7 +10,7 @@ from app.ocr.api_client import (
     derive_google_models_endpoint,
     derive_models_endpoint,
 )
-from app.ocr.models import ApiProfile, built_in_profiles
+from app.ocr.models import ApiProfile, built_in_profiles, mime_type_for_path
 
 
 class _FakeResponse:
@@ -379,6 +379,28 @@ class OcrApiClientTest(unittest.TestCase):
 
         self.assertEqual(200, result.exchange.status_code)
         self.assertEqual("Giấy A4", result.canonical.rows[0].description)
+
+
+class MimeTypeTest(unittest.TestCase):
+    def test_jpeg_extensions(self) -> None:
+        from pathlib import Path
+        self.assertEqual("image/jpeg", mime_type_for_path(Path("img.jpg")))
+        self.assertEqual("image/jpeg", mime_type_for_path(Path("img.jpeg")))
+        self.assertEqual("image/jpeg", mime_type_for_path(Path("img.JPG")))
+
+    def test_png_returns_png_mime(self) -> None:
+        from pathlib import Path
+        self.assertEqual("image/png", mime_type_for_path(Path("img.png")))
+
+    def test_heic_returns_heic_mime(self) -> None:
+        from pathlib import Path
+        self.assertEqual("image/heic", mime_type_for_path(Path("img.heic")))
+        self.assertEqual("image/heif", mime_type_for_path(Path("img.heif")))
+
+    def test_unknown_extension_defaults_to_jpeg(self) -> None:
+        from pathlib import Path
+        self.assertEqual("image/jpeg", mime_type_for_path(Path("img.unknown")))
+        self.assertEqual("image/jpeg", mime_type_for_path(Path("img")))
 
 
 if __name__ == "__main__":

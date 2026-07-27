@@ -234,6 +234,45 @@ MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE invoice_items ADD COLUMN image_id TEXT NOT NULL DEFAULT '';
     CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
     """,
+    """
+    CREATE TABLE invoice_items_new (
+        id TEXT PRIMARY KEY,
+        invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        image_id TEXT NOT NULL DEFAULT '',
+        line_number INTEGER NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        product_code TEXT NOT NULL DEFAULT '',
+        unit TEXT NOT NULL DEFAULT '',
+        requested_quantity TEXT NOT NULL DEFAULT '',
+        actual_quantity TEXT NOT NULL DEFAULT '',
+        unit_price TEXT NOT NULL DEFAULT '',
+        amount TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        product_id TEXT REFERENCES products(id),
+        ocr_source_text TEXT NOT NULL DEFAULT '',
+        UNIQUE(invoice_id, image_id, line_number)
+    );
+
+    INSERT INTO invoice_items_new (
+        id, invoice_id, image_id, line_number,
+        description, product_code, unit,
+        requested_quantity, actual_quantity, unit_price, amount, notes,
+        product_id, ocr_source_text
+    )
+    SELECT
+        id, invoice_id, image_id, line_number,
+        description, product_code, unit,
+        requested_quantity, actual_quantity, unit_price, amount, notes,
+        product_id, ocr_source_text
+    FROM invoice_items;
+
+    DROP TABLE invoice_items;
+    ALTER TABLE invoice_items_new RENAME TO invoice_items;
+
+    CREATE INDEX idx_invoice_items_invoice ON invoice_items(invoice_id, line_number);
+    CREATE INDEX idx_invoice_items_product ON invoice_items(product_id);
+    CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
+    """,
 )
 
 

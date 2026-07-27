@@ -66,18 +66,7 @@ from app.ui.batch_ocr_dialog import BatchOcrDialog
 from app.ui.history_dialog import HistoryDialog
 from app.ui.product_catalog import ProductCatalogDialog
 
-
-# MIME type gửi kèm ảnh OCR theo đuôi file; mặc định JPEG khi không nhận ra.
-OCR_MIME_TYPES = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".bmp": "image/bmp",
-    ".tif": "image/tiff",
-    ".tiff": "image/tiff",
-    ".heic": "image/heic",
-    ".heif": "image/heif",
-}
+from app.ocr.models import mime_type_for_path
 
 # Giới hạn độ dài thông điệp lỗi OCR lưu vào cột ocr_message.
 OCR_MESSAGE_LIMIT = 300
@@ -715,17 +704,28 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         images = self.repository.list_images(invoice_id)
         first_image = images[0] if images else None
         self._active_image_id = first_image.id if first_image else ""
-        # Thử nạp dòng cho ảnh đang chọn; nếu chưa có (hồ sơ cũ trước migration)
-        # thì dùng dòng legacy (image_id = '') làm dự phòng.
+        # Nạp dòng cho ảnh đang chọn; nếu chưa có thì để bảng trống.
         image_items = (
             self.repository.list_items(invoice_id, image_id=self._active_image_id)
             if first_image
-            else []
+            else self.repository.list_items(invoice_id)
         )
+        # Nếu hồ sơ cũ có dòng legacy (image_id = '' trước migration),
+        # migrate chúng sang ảnh đầu tiên một lần.
         if not image_items and first_image:
             legacy_items = self.repository.list_items(invoice_id, image_id="")
             if legacy_items:
-                image_items = legacy_items
+                # Xóa legacy items rồi insert lại với image_id đúng
+                with self.repository.database.connect() as connection:
+                    connection.execute(
+                        "DELETE FROM invoice_items WHERE invoice_id = ? AND image_id = ?",
+                        (invoice_id, ""),
+                    )
+                for item in legacy_items:
+                    item.image_id = first_image.id
+                image_items = self.repository.replace_items(
+                    invoice_id, legacy_items, image_id=first_image.id
+                )
         self.editor.set_invoice_items(
             invoice.id,
             image_items,
@@ -748,10 +748,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         alias_candidates = self.editor.alias_learning_candidates()
         try:
             self.current_invoice = self.repository.save(self.invoice_info.invoice_value())
+            items = self.editor.invoice_items()
+            current_image_id = items[0].image_id if items else self._active_image_id
             saved_items = self.repository.replace_items(
                 self.current_invoice.id,
-                self.editor.invoice_items(),
-                image_id=self._active_image_id,
+                items,
+                image_id=current_image_id,
             )
         except Exception as error:
             QMessageBox.critical(self, "Không thể lưu", str(error))
@@ -893,6 +895,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.editor.set_invoice_items(
                 self.current_invoice.id,
                 self.repository.list_items(self.current_invoice.id, image_id=image.id),
+                image_id=image.id,
             )
             self._schedule_review_refresh()
         # Làm mới review feedback để đảm bảo dữ liệu còn chính xác khi
@@ -1257,9 +1260,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 image_bytes,
                 api_key=api_key,
                 filename=input_path.name,
-                mime_type=OCR_MIME_TYPES.get(
-                    input_path.suffix.lower(), "image/jpeg"
-                ),
+                mime_type=mime_type_for_path(input_path),
                 prompt=profile.prompt_text,
             )
 

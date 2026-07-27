@@ -104,7 +104,7 @@ class _BatchWorker(QObject):
 
                 ocr_rows = result.canonical.rows
                 for ocr_row in ocr_rows:
-                    match = self._product_matcher.match(ocr_row)
+                    match = self._product_matcher.match_rows([ocr_row])[0]
                     audit = self._business_engine.process_item(ocr_row, match)
                     from decimal import Decimal
                     qty = float(audit.quantity) if audit.quantity is not None else 0.0
@@ -321,10 +321,35 @@ class BatchOcrDialog(QDialog):
 
     def _export(self) -> None:
         if not self._all_rows:
+            QMessageBox.information(self, "Không có dữ liệu", "Chưa có dòng dữ liệu nào để xuất.")
             return
-        suggested = next_available_export_path(
-            self._template_path.parent / "batch_export.xlsx"
+        self.status_label.setText("Đang mở hộp thoại xuất…")
+        invoices = self._selected_invoices()
+        company_name = company_address = tax_id = created_date = ""
+        for inv in invoices:
+            if not company_name and inv.seller:
+                company_name = inv.seller
+            if not company_address and inv.address:
+                company_address = inv.address
+            if not tax_id and inv.tax_code:
+                tax_id = inv.tax_code
+            if not created_date and inv.document_date:
+                created_date = inv.document_date
+            if all((company_name, company_address, tax_id, created_date)):
+                break
+        meta = InvoiceExportMetadata(
+            company_name=company_name,
+            company_address=company_address,
+            tax_id=tax_id,
+            created_date=created_date,
         )
+        try:
+            suggested = next_available_export_path(
+                self._template_path.parent / "batch_export.xlsx"
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Lỗi đường dẫn", str(exc))
+            return
         output_path, _ = QFileDialog.getSaveFileName(
             self,
             "Xuất Excel hàng loạt",
@@ -332,10 +357,11 @@ class BatchOcrDialog(QDialog):
             "Excel files (*.xlsx *.xls);;All files (*.*)",
         )
         if not output_path:
+            self.status_label.setText("Đã hủy xuất Excel")
             return
         try:
             self._excel_service.export(
-                self._template_path, output_path, self._all_rows
+                self._template_path, output_path, self._all_rows, meta
             )
             QMessageBox.information(
                 self,
