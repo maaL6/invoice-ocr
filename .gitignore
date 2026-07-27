@@ -13,6 +13,11 @@ venv/
 env/
 ENV/
 
+# Environment variables and secrets
+.env
+.env.*
+
+
 # Packaging and build output
 build/
 dist/
