@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from app.database.repositories import InvoiceRepository
 from app.database.product_repository import ProductRepository
-from app.domain.invoice import Invoice, InvoiceImage, InvoiceImageOcrPayload
+from app.domain.invoice import Invoice, InvoiceImage, InvoiceImageOcrPayload, InvoiceItem
 from app.domain.product import Product
 from app.ocr.api_client import OcrApiClient, OcrRunResult
 from app.ocr.models import OcrTableResult, OcrTableRow, normalize_ocr_payload
@@ -1100,7 +1100,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if invoice is None:
             QMessageBox.information(self, "Chưa có hồ sơ", "Hãy tạo hoặc mở hồ sơ trước khi xuất.")
             return
-        if not self.editor.content_rows():
+        if self.dirty and not self._save_current():
+            return
+        images = self.repository.list_images(invoice.id)
+        all_items: list[InvoiceItem] = []
+        for image in images:
+            items = self.repository.list_items(invoice.id, image_id=image.id)
+            all_items.extend(items)
+        if not all_items:
             QMessageBox.information(self, "Bảng trống", "Hãy nhập dữ liệu vào bảng trước khi xuất.")
             return
         template = self._get_template_path()
@@ -1119,7 +1126,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             created_date=meta.get("created_date", ""),
         )
         rows: list[InvoiceExportRow] = []
-        for _line, item in self.editor.content_rows():
+        for item in all_items:
             rows.append(
                 InvoiceExportRow(
                     document_date=meta.get("created_date", ""),

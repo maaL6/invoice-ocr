@@ -61,14 +61,16 @@ class _BatchWorker(QObject):
         self._image_service = image_service
 
     def run(self) -> None:
-        all_rows: list[InvoiceExportRow] = []
+        self._invoice_groups: dict[str, list[InvoiceExportRow]] = {}
         errors: list[str] = []
+        self._errors = errors
         total = sum(
             len(self._repository.list_images(inv.id)) for inv in self._invoices
         )
         done = 0
 
         for invoice in self._invoices:
+            invoice_rows: list[InvoiceExportRow] = []
             images = self._repository.list_images(invoice.id)
             for image in images:
                 try:
@@ -110,7 +112,7 @@ class _BatchWorker(QObject):
                     qty = float(audit.quantity) if audit.quantity is not None else 0.0
                     price = float(audit.applied_price) if audit.applied_price is not None else 0.0
                     amt = float(audit.invoice_amount) if audit.invoice_amount is not None else 0.0
-                    all_rows.append(
+                    invoice_rows.append(
                         InvoiceExportRow(
                             document_date=result.canonical.document_date or "",
                             product_name=audit.display_name or ocr_row.description,
@@ -123,7 +125,10 @@ class _BatchWorker(QObject):
                     )
                 done += 1
                 self.progress.emit(done, total, image.original_name)
+            if invoice_rows:
+                self._invoice_groups[invoice.id] = invoice_rows
 
+        all_rows = [row for rows in self._invoice_groups.values() for row in rows]
         summary = (
             f"Hoàn tất: {len(all_rows)} dòng từ {len(self._invoices)} hóa đơn"
         )
@@ -157,6 +162,7 @@ class BatchOcrDialog(QDialog):
         self._ocr_config = ocr_config
 
         self._all_rows: list[InvoiceExportRow] = []
+        self._invoice_groups: dict[str, list[InvoiceExportRow]] = {}
         self._worker: _BatchWorker | None = None
         self._thread: QThread | None = None
 
@@ -274,6 +280,7 @@ class BatchOcrDialog(QDialog):
             return
 
         self._all_rows = []
+        self._invoice_groups = {}
         self._set_ui_busy(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setMaximum(total_images)
@@ -306,10 +313,17 @@ class BatchOcrDialog(QDialog):
 
     def _on_batch_finished(self, rows: list, summary: str) -> None:
         self._all_rows = rows
+        self._invoice_groups = getattr(self._worker, "_invoice_groups", {})
         self._set_ui_busy(False)
         self.status_label.setText(summary)
+        worker_errors = getattr(self._worker, "_errors", [])
         if rows:
             self.export_btn.setEnabled(True)
+        if worker_errors and not rows:
+            detail = "\n".join(worker_errors[:10])
+            if len(worker_errors) > 10:
+                detail += f"\n…và {len(worker_errors) - 10} lỗi khác"
+            QMessageBox.warning(self, "Kết quả xử lý", detail)
 
     def _on_worker_error(self, message: str) -> None:
         self._set_ui_busy(False)
@@ -323,50 +337,47 @@ class BatchOcrDialog(QDialog):
         if not self._all_rows:
             QMessageBox.information(self, "Không có dữ liệu", "Chưa có dòng dữ liệu nào để xuất.")
             return
-        self.status_label.setText("Đang mở hộp thoại xuất…")
+        self.status_label.setText("Đang mở hộp thoại chọn thư mục…")
         invoices = self._selected_invoices()
-        company_name = company_address = tax_id = created_date = ""
-        for inv in invoices:
-            if not company_name and inv.seller:
-                company_name = inv.seller
-            if not company_address and inv.address:
-                company_address = inv.address
-            if not tax_id and inv.tax_code:
-                tax_id = inv.tax_code
-            if not created_date and inv.document_date:
-                created_date = inv.document_date
-            if all((company_name, company_address, tax_id, created_date)):
-                break
-        meta = InvoiceExportMetadata(
-            company_name=company_name,
-            company_address=company_address,
-            tax_id=tax_id,
-            created_date=created_date,
-        )
-        try:
-            suggested = next_available_export_path(
-                self._template_path.parent / "batch_export.xlsx"
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Lỗi đường dẫn", str(exc))
-            return
-        output_path, _ = QFileDialog.getSaveFileName(
+        output_dir = QFileDialog.getExistingDirectory(
             self,
-            "Xuất Excel hàng loạt",
-            str(suggested),
-            "Excel files (*.xlsx *.xls);;All files (*.*)",
+            "Chọn thư mục xuất Excel",
+            str(self._template_path.parent),
         )
-        if not output_path:
+        if not output_dir:
             self.status_label.setText("Đã hủy xuất Excel")
             return
-        try:
-            self._excel_service.export(
-                self._template_path, output_path, self._all_rows, meta
+        output_dir = Path(output_dir)
+        exported = 0
+        errors: list[str] = []
+        for inv in invoices:
+            rows = self._invoice_groups.get(inv.id, [])
+            if not rows:
+                continue
+            meta = InvoiceExportMetadata(
+                company_name=inv.seller or "",
+                company_address=inv.address or "",
+                tax_id=inv.tax_code or "",
+                created_date=inv.document_date or "",
             )
+            filename = f"{inv.document_number or inv.id}.xlsx"
+            try:
+                output_path = next_available_export_path(output_dir / filename)
+                self._excel_service.export(
+                    self._template_path, output_path, rows, meta
+                )
+                exported += len(rows)
+            except Exception as exc:
+                errors.append(f"{filename}: {exc}")
+        if errors:
+            detail = "\n".join(errors[:5])
+            if len(errors) > 5:
+                detail += f"\n…và {len(errors) - 5} lỗi khác"
+            QMessageBox.warning(self, "Kết quả xuất", detail)
+        if exported:
+            self.status_label.setText(f"Đã xuất {exported} dòng vào {output_dir}")
             QMessageBox.information(
                 self,
                 "Xuất thành công",
-                f"Đã xuất {len(self._all_rows)} dòng ra:\n{output_path}",
+                f"Đã xuất {exported} dòng vào thư mục:\n{output_dir}",
             )
-        except Exception as error:
-            QMessageBox.critical(self, "Lỗi xuất Excel", str(error))
