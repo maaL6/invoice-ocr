@@ -7,7 +7,7 @@ from pathlib import Path
 from app.database.connection import Database
 from app.database.product_repository import ProductRepository
 from app.domain.product import ProductImportRow
-from app.ocr_lab.models import OcrTableRow
+from app.ocr.models import OcrTableRow
 from app.services.invoice_business_engine import (
     AUDIT_OK,
     AUDIT_UNKNOWN,

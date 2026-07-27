@@ -212,6 +212,24 @@ MIGRATIONS: tuple[str, ...] = (
         updated_at TEXT NOT NULL
     );
     """,
+    """
+    ALTER TABLE invoice_image_ocr ADD COLUMN source_edit_version INTEGER;
+
+    UPDATE invoice_image_ocr
+    SET source_edit_version = (
+        SELECT CASE
+            WHEN invoice_image_ocr.updated_at >= invoice_images.updated_at
+                THEN invoice_images.edit_version
+            ELSE NULL
+        END
+        FROM invoice_images
+        WHERE invoice_images.id = invoice_image_ocr.image_id
+    );
+    """,
+    """
+    ALTER TABLE invoice_items
+        ADD COLUMN ocr_source_text TEXT NOT NULL DEFAULT '';
+    """,
 )
 
 

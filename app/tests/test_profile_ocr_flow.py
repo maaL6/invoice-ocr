@@ -16,8 +16,9 @@ from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 from app.database.connection import Database  # noqa: E402
 from app.database.repositories import InvoiceRepository  # noqa: E402
 from app.domain.invoice import InvoiceImage  # noqa: E402
-from app.ocr_lab.api_client import ApiExchange, OcrApiError, OcrRunResult  # noqa: E402
-from app.ocr_lab.models import (  # noqa: E402
+from app.domain.product import ProductImportRow  # noqa: E402
+from app.ocr.api_client import ApiExchange, OcrApiError, OcrRunResult  # noqa: E402
+from app.ocr.models import (  # noqa: E402
     ApiProfile,
     OcrTableResult,
     OcrTableRow,
@@ -25,7 +26,7 @@ from app.ocr_lab.models import (  # noqa: E402
 )
 from app.services.image_service import ImageService  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
-from app.ui.ocr_config_dialog import OcrRunConfig  # noqa: E402
+from app.ocr.settings import OcrRunConfig  # noqa: E402
 
 
 class _FakeOcrApiClient:
@@ -190,6 +191,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
         assert payload is not None
         self.assertIn("Giấy A4", payload.original_ocr_json)
         self.assertEqual('{"status": "success"}', payload.raw_response)
+        self.assertEqual(image.edit_version, payload.source_edit_version)
 
         call = _FakeOcrApiClient.calls[0]
         self.assertEqual("sk-test", call["api_key"])
@@ -198,6 +200,87 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
         self.assertIn("Cần kiểm tra", self.window.image_viewer.ocr_status.text())
         self.assertIn("2 dòng", self.window.statusBar().currentMessage())
+
+    def test_ocr_result_is_automatically_matched_before_showing_table(self) -> None:
+        self.window.product_repository.import_rows(
+            [ProductImportRow(1, "Giấy A4", unit="Ram", unit_price="70000")],
+            source_path="catalog.xlsx",
+            sheet_name="Products",
+        )
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = OcrRunResult(
+            canonical=OcrTableResult(
+                status="success",
+                rows=(
+                    OcrTableRow(
+                        1,
+                        description="Giấy A4",
+                        unit="Ram",
+                        actual_quantity="2",
+                        unit_price="65000",
+                        amount="130000",
+                    ),
+                ),
+            ),
+            exchange=ApiExchange(200, 20, "application/json", "{}", {}),
+        )
+
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        item = self.window.editor.model.item_at(0)
+        self.assertIsNotNone(item)
+        assert item is not None
+        self.assertIsNotNone(item.product_id)
+        self.assertEqual("Giấy A4", item.description)
+        self.assertEqual("70000", item.unit_price)
+        self.assertEqual("140000", item.amount)
+        self.assertEqual("Giấy A4", item.ocr_source_text)
+        self.assertEqual("review", self.repository.get_image(image.id).ocr_status)  # type: ignore[union-attr]
+
+    def test_correcting_auto_match_learns_original_ocr_text(self) -> None:
+        self.window.product_repository.import_rows(
+            [
+                ProductImportRow(1, "Giấy A4", unit="Ram", unit_price="70000"),
+                ProductImportRow(2, "Giấy A3", unit="Ram", unit_price="90000"),
+            ],
+            source_path="catalog.xlsx",
+            sheet_name="Products",
+        )
+        self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = OcrRunResult(
+            canonical=OcrTableResult(
+                status="success",
+                rows=(OcrTableRow(1, description="Giấy A4", unit="Ram"),),
+            ),
+            exchange=ApiExchange(200, 20, "application/json", "{}", {}),
+        )
+        self.window._request_ocr()
+        self._wait_for_background()
+        target = next(
+            product
+            for product in self.window.product_repository.list_all()
+            if product.name == "Giấy A3"
+        )
+
+        with patch.object(
+            QMessageBox,
+            "question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            self.assertTrue(self.window.editor.model.apply_product(0, target))
+
+        learned = self.window.product_repository.product_for_exact_alias("Giấy A4")
+        self.assertIsNotNone(learned)
+        self.assertEqual(target.id, learned.id)  # type: ignore[union-attr]
+        rematched = self.window.product_matcher.match_item("Giấy A4")
+        self.assertEqual(target.id, rematched.product.id)  # type: ignore[union-attr]
+        self.assertEqual(
+            "Giấy A4",
+            self.window.editor.model.item_at(0).ocr_source_text,  # type: ignore[union-attr]
+        )
 
     def test_declining_replacement_keeps_manual_table_rows(self) -> None:
         image = self._prepare_invoice_with_image()
@@ -385,15 +468,66 @@ class ProfileOcrFlowTest(unittest.TestCase):
 
         self.window._request_ocr()
         self.assertFalse(self.window.image_viewer.ocr_button.isEnabled())
+        self.assertFalse(self.window.image_viewer.edit_button.isEnabled())
+        self.assertFalse(self.window.remove_image_button.isEnabled())
 
         self.window.image_list.setCurrentRow(1)
         self.app.processEvents()
         # set_image_data bật lại các nút khác nhưng nút OCR phải giữ khóa.
         self.assertFalse(self.window.image_viewer.ocr_button.isEnabled())
+        self.assertTrue(self.window.image_viewer.edit_button.isEnabled())
+        self.assertTrue(self.window.remove_image_button.isEnabled())
+
+        self.window.image_list.setCurrentRow(0)
+        self.app.processEvents()
+        self.assertFalse(self.window.image_viewer.edit_button.isEnabled())
+        self.assertFalse(self.window.remove_image_button.isEnabled())
 
         gate.set()
         self._wait_for_background()
         self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
+
+    def test_ocr_is_blocked_while_image_has_unsaved_edits(self) -> None:
+        self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        self.window._begin_image_edit()
+
+        with patch.object(QMessageBox, "information", return_value=None) as info:
+            self.window._request_ocr()
+
+        self.assertTrue(info.called)
+        self.assertFalse(self.window._ocr_pending)
+        self.assertEqual([], _FakeOcrApiClient.calls)
+        self.assertEqual([], self.window.editor.invoice_items())
+        self.window._cancel_image_edit()
+
+    def test_result_is_discarded_if_image_version_changes_during_ocr(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+
+        self.window._request_ocr()
+        updated = self.repository.update_image_edit(
+            image.id,
+            processed_relative_path="",
+            rotation=90,
+            crop_points="",
+            preset="document",
+        )
+        self.assertIsNotNone(updated)
+        gate.set()
+        self._wait_for_background()
+
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual(image.edit_version + 1, stored.edit_version)
+        self.assertEqual("pending", stored.ocr_status)
+        self.assertIn("thay đổi", stored.ocr_message)
+        self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
+        self.assertEqual([], self.window.editor.invoice_items())
 
     def test_saving_does_not_confirm_review_image_without_applied_result(
         self,

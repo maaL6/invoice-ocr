@@ -1,17 +1,11 @@
-"""Dialog "Cấu hình OCR" gọn cho app chính.
-
-Cho phép chọn một API profile (preset hoặc đã lưu), nhập API key phiên,
-chọn model và chỉnh prompt trước khi chạy OCR trên hồ sơ. Đây không phải
-trình soạn profile đầy đủ như cửa sổ Xử lý lô OCR: người dùng chỉ chọn và
-dùng; model/prompt chỉnh tại đây được áp lên profile qua dataclasses.replace
-và chỉ tồn tại trong phiên. API key tuyệt đối không được ghi xuống đĩa.
-"""
+"""Cấu hình OCR gọn cho người dùng cuối của ứng dụng chính."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -20,36 +14,23 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from app.ocr_lab.api_client import ModelListResult, OcrApiClient
-from app.ocr_lab.models import DEFAULT_TABLE_PROMPT, ApiProfile, built_in_profiles
-from app.ocr_lab.profile_store import ApiProfileStore
+from app.ocr.api_client import ModelListResult, OcrApiClient
+from app.ocr.models import DEFAULT_TABLE_PROMPT, ApiProfile, built_in_profiles
+from app.ocr.settings import OcrRunConfig
 from app.ui.background_task import BackgroundDispatchMixin
 
 
-@dataclass(frozen=True, slots=True)
-class OcrRunConfig:
-    """Cấu hình chạy OCR của phiên hiện tại.
-
-    profile đã được áp model/prompt người dùng chỉnh trong dialog;
-    api_key chỉ giữ trong bộ nhớ, không bao giờ được lưu.
-    """
-
-    profile: ApiProfile
-    api_key: str
-
-
 class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
-    """Dialog chọn cấu hình OCR: profile, API key phiên, model và prompt."""
+    """Chọn một provider/endpoint/model; prompt được app quản lý nội bộ."""
 
     def __init__(
         self,
-        profile_store: ApiProfileStore,
         api_client: OcrApiClient,
         *,
         current: OcrRunConfig | None = None,
@@ -57,23 +38,38 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Cấu hình OCR")
-        self.setMinimumWidth(520)
-        self.profile_store = profile_store
+        self.setMinimumWidth(560)
         self.api_client = api_client
         self._result_config: OcrRunConfig | None = None
         self._init_background_dispatch()
         self._models_running = False
         self._closed = False
 
-        self.profile_combo = QComboBox()
-        for profile in (*built_in_profiles(), *profile_store.list_all()):
-            label = f"{profile.name} (preset)" if profile.built_in else profile.name
-            self.profile_combo.addItem(label, profile)
+        self.provider_combo = QComboBox()
+        for profile in built_in_profiles():
+            self.provider_combo.addItem(profile.name, profile)
+
+        self.endpoint = QLineEdit()
+        self.endpoint.setPlaceholderText("https://api.example.com/v1/chat/completions")
 
         self.api_key = QLineEdit()
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key.setPlaceholderText("Nhập API key cho phiên này")
-        self.key_hint = QLabel("API key chỉ giữ trong phiên, không được lưu")
+        self.api_key.setPlaceholderText("Nhập API key")
+        self.show_key = QCheckBox("Hiện API key")
+        self.show_key.toggled.connect(
+            lambda shown: self.api_key.setEchoMode(
+                QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
+            )
+        )
+        key_row = QWidget()
+        key_layout = QHBoxLayout(key_row)
+        key_layout.setContentsMargins(0, 0, 0, 0)
+        key_layout.setSpacing(8)
+        key_layout.addWidget(self.api_key, 1)
+        key_layout.addWidget(self.show_key)
+        self.key_hint = QLabel(
+            "API key được lưu trong Windows Credential Manager, không ghi vào file cấu hình."
+        )
         self.key_hint.setObjectName("mutedText")
         self.key_hint.setWordWrap(True)
 
@@ -81,112 +77,105 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.model.setEditable(True)
         self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         if self.model.lineEdit() is not None:
-            self.model.lineEdit().setPlaceholderText(
-                "Nhập hoặc tải danh sách model"
-            )
-        self.fetch_models_button = QPushButton("Tải danh sách model")
-        self.fetch_models_button.setToolTip(
-            "Tự suy ra endpoint /models từ profile và dùng cùng API key"
-        )
-        self.fetch_models_button.clicked.connect(self._fetch_models)
+            self.model.lineEdit().setPlaceholderText("Tên model OCR")
+
+        self.test_connection_button = QPushButton("Kiểm tra kết nối")
+        self.test_connection_button.clicked.connect(self._fetch_models)
         model_row = QWidget()
         model_layout = QHBoxLayout(model_row)
         model_layout.setContentsMargins(0, 0, 0, 0)
         model_layout.setSpacing(6)
         model_layout.addWidget(self.model, 1)
-        model_layout.addWidget(self.fetch_models_button)
+        model_layout.addWidget(self.test_connection_button)
 
-        self.prompt_editor = QPlainTextEdit()
-        self.prompt_editor.setMinimumHeight(180)
+        self.timeout_seconds = QSpinBox()
+        self.timeout_seconds.setRange(5, 600)
+        self.timeout_seconds.setSuffix(" giây")
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        form.addRow("Cấu hình", self.profile_combo)
-        form.addRow("API key", self.api_key)
-        form.addRow("", self.key_hint)
+        form.addRow("Nhà cung cấp", self.provider_combo)
+        form.addRow("Endpoint", self.endpoint)
         form.addRow("Model", model_row)
-        form.addRow("Prompt", self.prompt_editor)
+        form.addRow("API key", key_row)
+        form.addRow("", self.key_hint)
+        form.addRow("Timeout", self.timeout_seconds)
+
+        note = QLabel(
+            "Prompt và định dạng kết quả do ứng dụng quản lý để mọi lần OCR trả về cùng cấu trúc."
+        )
+        note.setObjectName("mutedText")
+        note.setWordWrap(True)
 
         self.button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
+            QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
+        self.button_box.button(QDialogButtonBox.StandardButton.Save).setText("Lưu")
         self.button_box.button(QDialogButtonBox.StandardButton.Cancel).setText("Hủy")
         self.button_box.accepted.connect(self._confirm)
         self.button_box.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        layout.addWidget(note)
         layout.addWidget(self.button_box)
 
-        self.profile_combo.currentIndexChanged.connect(self._profile_changed)
-        if current is not None:
-            self._restore_from(current)
-        else:
+        self.provider_combo.currentIndexChanged.connect(self._profile_changed)
+        if current is None:
             self._profile_changed()
-
-    # ------------------------------------------------------------------ API
+        else:
+            self._restore_from(current)
 
     def result_config(self) -> OcrRunConfig | None:
-        """Trả về cấu hình đã xác nhận, hoặc None nếu người dùng hủy."""
         return self._result_config
 
-    # ------------------------------------------------------------- nội bộ
-
     def _selected_profile(self) -> ApiProfile:
-        profile = self.profile_combo.currentData()
+        profile = self.provider_combo.currentData()
         if isinstance(profile, ApiProfile):
             return profile
         return built_in_profiles()[0]
 
     def _profile_for_run(self) -> ApiProfile:
-        """Áp model/prompt người dùng chỉnh lên profile đang chọn."""
         base = self._selected_profile()
         return replace(
             base,
+            id=f"production-{base.request_mode}",
+            name=base.name,
+            endpoint=self.endpoint.text().strip(),
             model=self.model.currentText().strip(),
-            prompt_text=self.prompt_editor.toPlainText().strip()
-            or DEFAULT_TABLE_PROMPT,
+            prompt_text=DEFAULT_TABLE_PROMPT,
+            timeout_seconds=self.timeout_seconds.value(),
+            built_in=False,
         )
 
     def _profile_changed(self) -> None:
-        profile = self.profile_combo.currentData()
-        if not isinstance(profile, ApiProfile):
-            return
-        self.api_key.clear()
+        profile = self._selected_profile()
+        self.endpoint.setText(profile.endpoint)
         self.model.clear()
         self.model.setEditText(profile.model)
-        self.prompt_editor.setPlainText(profile.prompt_text or DEFAULT_TABLE_PROMPT)
+        self.timeout_seconds.setValue(profile.timeout_seconds)
 
     def _restore_from(self, current: OcrRunConfig) -> None:
-        """Khôi phục form theo cấu hình của phiên trước."""
         index = next(
             (
                 i
-                for i in range(self.profile_combo.count())
-                if isinstance(
-                    (item := self.profile_combo.itemData(i)), ApiProfile
-                )
-                and item.id == current.profile.id
+                for i in range(self.provider_combo.count())
+                if isinstance(self.provider_combo.itemData(i), ApiProfile)
+                and self.provider_combo.itemData(i).request_mode
+                == current.profile.request_mode
             ),
-            -1,
+            0,
         )
-        if index < 0:
-            # Profile đã bị xóa khỏi store: vẫn giữ lại để phiên dùng tiếp.
-            self.profile_combo.addItem(current.profile.name, current.profile)
-            index = self.profile_combo.count() - 1
-        self.profile_combo.blockSignals(True)
-        self.profile_combo.setCurrentIndex(index)
-        self.profile_combo.blockSignals(False)
-        self.api_key.setText(current.api_key)
-        self.model.clear()
+        self.provider_combo.blockSignals(True)
+        self.provider_combo.setCurrentIndex(index)
+        self.provider_combo.blockSignals(False)
+        self.endpoint.setText(current.profile.endpoint)
         self.model.setEditText(current.profile.model)
-        self.prompt_editor.setPlainText(
-            current.profile.prompt_text or DEFAULT_TABLE_PROMPT
-        )
+        self.api_key.setText(current.api_key)
+        self.timeout_seconds.setValue(current.profile.timeout_seconds)
 
     def _drop_background_results(self) -> bool:
-        # Dialog đã đóng: bỏ callback nền muộn, không đụng widget đã ẩn.
         return self._closed
 
     def done(self, result: int) -> None:
@@ -194,46 +183,51 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         super().done(result)
 
     def _fetch_models(self) -> None:
-        """Tải danh sách model ở luồng nền để không đóng băng giao diện.
-
-        Request /models có thể chờ tới profile.timeout_seconds (mặc định 90s)
-        khi endpoint không kết nối được; chạy đồng bộ sẽ treo toàn bộ app.
-        """
         if self._models_running:
             return
         profile = self._profile_for_run()
-        api_key = self.api_key.text()
+        if not profile.endpoint or not self.api_key.text().strip():
+            QMessageBox.warning(
+                self,
+                "Thiếu cấu hình",
+                "Hãy nhập endpoint và API key trước khi kiểm tra kết nối.",
+            )
+            return
+        api_key = self.api_key.text().strip()
         previous_model = self.model.currentText().strip()
         self._models_running = True
-        self.fetch_models_button.setEnabled(False)
-        self.fetch_models_button.setText("Đang tải…")
+        self.test_connection_button.setEnabled(False)
+        self.test_connection_button.setText("Đang kiểm tra…")
 
         def finish() -> None:
             self._models_running = False
-            self.fetch_models_button.setEnabled(True)
-            self.fetch_models_button.setText("Tải danh sách model")
+            self.test_connection_button.setEnabled(True)
+            self.test_connection_button.setText("Kiểm tra kết nối")
 
         def succeeded(result: object) -> None:
             finish()
             if not isinstance(result, ModelListResult) or not result.models:
                 QMessageBox.warning(
                     self,
-                    "Không thể tải danh sách model",
-                    "API trả kết quả danh sách model không hợp lệ.",
+                    "Không thể kiểm tra kết nối",
+                    "API phản hồi nhưng không trả danh sách model hợp lệ.",
                 )
                 return
-            self.model.blockSignals(True)
             self.model.clear()
             self.model.addItems(list(result.models))
             if previous_model and previous_model not in result.models:
                 self.model.insertItem(0, previous_model)
             selected = self.model.findText(previous_model)
             self.model.setCurrentIndex(selected if selected >= 0 else 0)
-            self.model.blockSignals(False)
+            QMessageBox.information(
+                self,
+                "Kết nối thành công",
+                f"Đã kết nối và nhận {len(result.models)} model.",
+            )
 
         def failed(message: str) -> None:
             finish()
-            QMessageBox.warning(self, "Không thể tải danh sách model", message)
+            QMessageBox.warning(self, "Không thể kết nối OCR", message)
 
         self._start_background(
             lambda: self.api_client.fetch_models(profile, api_key=api_key),
@@ -244,8 +238,8 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
     def _confirm(self) -> None:
         profile = self._profile_for_run()
         missing: list[str] = []
-        if not profile.endpoint.strip():
-            missing.append("endpoint (profile đang chọn chưa có endpoint)")
+        if not profile.endpoint:
+            missing.append("endpoint")
         if not profile.model:
             missing.append("model")
         if not self.api_key.text().strip():
@@ -258,6 +252,10 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
             )
             return
         self._result_config = OcrRunConfig(
-            profile=profile, api_key=self.api_key.text()
+            profile=profile,
+            api_key=self.api_key.text().strip(),
         )
         self.accept()
+
+
+__all__ = ["OcrConfigDialog", "OcrRunConfig"]

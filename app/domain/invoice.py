@@ -70,6 +70,9 @@ class InvoiceImageOcrPayload:
     original_ocr_json: str = ""
     raw_response: str = ""
     updated_at: str = ""
+    # Phiên bản ảnh xử lý đã thực sự được gửi OCR. None nghĩa là payload cũ
+    # không thể chứng minh còn khớp với pixels hiện tại.
+    source_edit_version: int | None = None
 
 
 @dataclass(slots=True)
@@ -88,6 +91,9 @@ class InvoiceItem:
     amount: str = ""
     notes: str = ""
     product_id: str | None = None
+    # Mô tả nguyên bản API OCR trả về. Giá trị này không đổi khi app điền
+    # tên sản phẩm chuẩn, nhờ đó lựa chọn sửa của người dùng học đúng alias.
+    ocr_source_text: str = ""
 
     def has_content(self) -> bool:
         return any(

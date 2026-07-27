@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStyle,
-    QTabWidget,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -29,24 +28,33 @@ from PySide6.QtWidgets import (
 
 from app.database.repositories import InvoiceRepository
 from app.database.product_repository import ProductRepository
-from app.domain.invoice import Invoice, InvoiceImage, InvoiceImageOcrPayload, InvoiceItem
+from app.domain.invoice import Invoice, InvoiceImage, InvoiceImageOcrPayload
 from app.domain.product import Product
-from app.ocr_lab.api_client import OcrApiClient, OcrRunResult
-from app.ocr_lab.main_window import OcrLabWindow
-from app.ocr_lab.models import OcrTableResult, OcrTableRow, normalize_ocr_payload
-from app.ocr_lab.profile_store import ApiProfileStore, migrate_legacy_api_profiles
-from app.ocr_lab.session_store import OcrSessionStore
+from app.ocr.api_client import OcrApiClient, OcrRunResult
+from app.ocr.models import OcrTableResult, OcrTableRow, normalize_ocr_payload
+from app.ocr.settings import OcrRunConfig, OcrSettingsStore
 from app.services.image_service import ImageService, SUPPORTED_IMAGE_EXTENSIONS
 from app.services.image_processing import ImageEditRecipe
-from app.services.invoice_business_engine import InvoiceBusinessEngine
-from app.services.product_matcher import ProductMatcher, ProductMatchResult
+from app.services.invoice_business_engine import (
+    AUDIT_OK,
+    AUDIT_UNKNOWN,
+    AUDIT_WARNING_DATA,
+    InvoiceAuditResult,
+    InvoiceBusinessEngine,
+)
+from app.services.product_matcher import (
+    MATCH_OK,
+    MATCH_UNKNOWN,
+    MATCH_WARNING,
+    ProductMatcher,
+    ProductMatchResult,
+)
 from app.ui.background_task import BackgroundDispatchMixin
 from app.ui.image_edit_controller import ImageEditControllerMixin
 from app.ui.image_viewer import ImageViewer, OCR_STATUS_LABELS
 from app.ui.invoice_editor import InvoiceEditor
-from app.ui.invoice_review_panel import InvoiceReviewPanel
-from app.ui.invoice_table import InvoiceTableEditor
-from app.ui.ocr_config_dialog import OcrConfigDialog, OcrRunConfig
+from app.ui.invoice_table import InvoiceTableEditor, RowFeedback
+from app.ui.ocr_config_dialog import OcrConfigDialog
 from app.ui.product_catalog import ProductCatalogDialog
 
 
@@ -65,12 +73,13 @@ OCR_MIME_TYPES = {
 # Giới hạn độ dài thông điệp lỗi OCR lưu vào cột ocr_message.
 OCR_MESSAGE_LIMIT = 300
 
-# Tiêu đề gốc của hai tab kiểm tra chất lượng; khi có cảnh báo sẽ kèm số đếm.
-REVIEW_MATCH_TAB_TITLE = "Khớp sản phẩm"
-REVIEW_AUDIT_TAB_TITLE = "Đối soát"
-
 # Sửa bảng xong chờ một nhịp ngắn rồi mới khớp lại để không chạy theo từng phím.
 REVIEW_DEBOUNCE_MS = 400
+
+# Ngưỡng của luồng người dùng cuối: mức trung bình vẫn tự điền nhưng phải giữ
+# cảnh báo vàng; chỉ từ 90 điểm mới được xem là khớp chắc chắn.
+AUTO_MATCH_REVIEW_THRESHOLD = 50.0
+AUTO_MATCH_CONFIDENT_THRESHOLD = 90.0
 
 
 def _mean_ocr_confidence(rows: tuple[OcrTableRow, ...]) -> float | None:
@@ -96,10 +105,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         # Thư mục dữ liệu app chính; suy ra từ vị trí database khi không truyền
         # (giữ tương thích với các chỗ dựng MainWindow trực tiếp trong test).
         self.data_dir = Path(data_dir) if data_dir is not None else repository.database.path.parent
-        self._batch_window: OcrLabWindow | None = None
-        # Cấu hình OCR của phiên (profile + API key): chỉ giữ trong RAM,
-        # tuyệt đối không ghi xuống đĩa.
-        self._ocr_config: OcrRunConfig | None = None
+        self.ocr_settings_store = OcrSettingsStore(
+            self.data_dir / "ocr_settings.json"
+        )
+        # Một cấu hình production duy nhất. Thông số thường nằm trong file
+        # app; API key được OcrSettingsStore đọc từ Windows Credential Manager.
+        self._ocr_config = self.ocr_settings_store.load()
         self._ocr_pending = False
         # Ảnh đang được gửi OCR (để gỡ trạng thái 'processing' khi đóng app).
         self._ocr_image_id: str | None = None
@@ -164,6 +175,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.editor.changed.connect(self._mark_dirty)
         self.editor.changed.connect(self._schedule_review_refresh)
         self.editor.product_lookup_requested.connect(self._choose_product)
+        self.editor.model.product_applied.connect(self._on_table_product_applied)
+        self._suppress_product_alias_signal = False
 
         # Engine khớp sản phẩm dựng LƯỜI qua property product_matcher: tránh
         # đọc danh mục khi khởi động và không đòi hỏi bảng products lúc dựng
@@ -171,15 +184,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._product_matcher: ProductMatcher | None = None
         self.business_engine = InvoiceBusinessEngine()
         self._review_matches: list[ProductMatchResult] = []
-        # Bản sao item của snapshot đã khớp: khi áp sản phẩm, dòng đích được
-        # TÌM LẠI theo danh tính (id + mô tả) thay vì tin chỉ số cũ — bảng có
-        # thể đã đổi cấu trúc (xóa/chèn dòng, lưu dồn dòng trống, OCR nạp lại)
-        # trong lúc kết quả còn hiển thị chờ debounce khớp lại.
-        self._review_items: list[InvoiceItem] = []
-        # Ánh xạ: dòng thứ i của bảng khớp/đối soát ↔ chỉ số dòng thật trên
-        # bảng nhập liệu TẠI THỜI ĐIỂM snapshot (chỉ dòng has_content() mới
-        # được khớp); chỉ mang tính hiển thị/chẩn đoán, không dùng để ghi.
-        self._review_row_map: list[int] = []
         # Thế hệ kết quả: worker cũ về muộn (đã có lượt khớp mới hơn) bị bỏ.
         self._review_generation = 0
         self._review_timer = QTimer(self)
@@ -187,32 +191,24 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._review_timer.setInterval(REVIEW_DEBOUNCE_MS)
         self._review_timer.timeout.connect(self._run_review_refresh)
 
-        self.review_panel = InvoiceReviewPanel(self)
-        self.review_panel.confirm_requested.connect(self._confirm_match_suggestion)
-        self.review_panel.choose_requested.connect(self._choose_product_for_match)
-
         data_workspace = QWidget()
         data_workspace.setObjectName("dataWorkspace")
+        # Bảng có nhiều cột nên minimumSizeHint rất rộng. Cho phép splitter thu gọn
+        # khung dữ liệu ở màn hình nhỏ; người dùng vẫn cuộn ngang trong bảng khi cần.
+        data_workspace.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         data_layout = QVBoxLayout(data_workspace)
         data_layout.setContentsMargins(0, 0, 0, 0)
         data_layout.setSpacing(6)
         data_layout.addWidget(self.invoice_info)
         data_layout.addWidget(self.editor, 1)
 
-        self.data_tabs = QTabWidget()
-        self.data_tabs.setObjectName("dataTabs")
-        self.data_tabs.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding
-        )
-        self.data_tabs.addTab(data_workspace, "Nhập liệu")
-        self.data_tabs.addTab(self.review_panel.match_page, REVIEW_MATCH_TAB_TITLE)
-        self.data_tabs.addTab(self.review_panel.audit_page, REVIEW_AUDIT_TAB_TITLE)
-
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self.sidebar)
         self.splitter.addWidget(self.image_viewer)
-        self.splitter.addWidget(self.data_tabs)
+        self.splitter.addWidget(data_workspace)
         self.splitter.setSizes([260, 500, 840])
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 2)
@@ -318,10 +314,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.catalog_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
         self.catalog_action.triggered.connect(self._open_product_catalog)
 
-        self.batch_ocr_action = QAction("Xử lý lô OCR…", self)
-        self.batch_ocr_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        self.batch_ocr_action.triggered.connect(self._open_batch_ocr)
-
         self.ocr_config_action = QAction("Cấu hình OCR…", self)
         self.ocr_config_action.triggered.connect(self._configure_ocr)
 
@@ -341,7 +333,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         toolbar.addSeparator()
         toolbar.addAction(self.add_image_action)
         toolbar.addAction(self.catalog_action)
-        toolbar.addAction(self.batch_ocr_action)
         toolbar.addSeparator()
         toolbar.addAction(self.save_action)
         toolbar.addAction(self.delete_action)
@@ -364,63 +355,27 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         data_menu = self.menuBar().addMenu("&Dữ liệu")
         data_menu.addAction(self.catalog_action)
-        data_menu.addAction(self.ocr_config_action)
-        data_menu.addAction(self.batch_ocr_action)
+
+        settings_menu = self.menuBar().addMenu("&Cài đặt")
+        settings_menu.addAction(self.ocr_config_action)
 
     def _open_product_catalog(self) -> None:
         dialog = ProductCatalogDialog(self.product_repository, parent=self)
-        # Nhập Excel trong dialog phải nạp lại cache khớp (như chế độ lô);
-        # thiếu bước này hai tab kiểm tra tiếp tục đối chiếu danh mục cũ.
+        # Nhập Excel trong dialog phải nạp lại cache để lượt kiểm tra nền
+        # không tiếp tục đối chiếu danh mục cũ.
         dialog.catalog_changed.connect(self._on_catalog_changed)
         dialog.exec()
 
     def _on_catalog_changed(self) -> None:
         """Danh mục vừa đổi (nhập Excel…): nạp lại cache khớp rồi hẹn khớp lại.
 
-        Tương đương bước reload_cache() + re-match của chế độ lô sau import
-        (app/ocr_lab/main_window.py). Không có bước này, ProductMatcher giữ
-        danh mục cũ vô thời hạn: tab Khớp sản phẩm vẫn báo CHƯA KHỚP với sản
-        phẩm đã nhập, tab Đối soát vẫn áp giá cũ, cho tới khi khởi động lại
-        app hoặc tình cờ learn() một alias.
+        Không có bước này, ProductMatcher giữ danh mục cũ vô thời hạn: bảng vẫn
+        báo chưa khớp với sản phẩm đã nhập và áp giá cũ cho tới khi khởi động lại
+        app hoặc học một alias mới.
         """
         if self._product_matcher is not None:
             self._product_matcher.reload_cache()
         self._schedule_review_refresh()
-
-    def _open_batch_ocr(self) -> None:
-        """Mở cửa sổ Xử lý lô OCR dùng chung Database với app chính."""
-        if self._batch_window is not None:
-            if self._batch_window.isVisible():
-                # Chỉ giữ một instance: đưa cửa sổ đang mở lên trước.
-                self._batch_window.raise_()
-                self._batch_window.activateWindow()
-                return
-            # Cửa sổ cũ đã đóng: bỏ instance cũ để dựng lại từ đầu.
-            self._batch_window.deleteLater()
-            self._batch_window = None
-        profile_path = migrate_legacy_api_profiles(self.data_dir)
-        window = OcrLabWindow(
-            ApiProfileStore(profile_path),
-            product_repository=self.product_repository,
-            session_store=OcrSessionStore(self.repository.database),
-        )
-        window.setWindowTitle("Xử lý lô OCR")
-        # Cửa sổ lô dùng chung ProductRepository: nhập bảng giá bên đó cũng
-        # phải nạp lại cache ProductMatcher của cửa sổ chính.
-        window.catalog_changed.connect(self._on_catalog_changed)
-        self._batch_window = window
-        window.show()
-        window.raise_()
-        window.activateWindow()
-
-    def _close_batch_window(self) -> None:
-        """Đóng cửa sổ Xử lý lô OCR (nếu đang mở) khi app chính thoát."""
-        if self._batch_window is None:
-            return
-        window = self._batch_window
-        self._batch_window = None
-        window.close()
-        window.deleteLater()
 
     def _choose_product(self) -> None:
         if self.current_invoice is None:
@@ -450,20 +405,91 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if product is not None and self.editor.apply_product(product):
             self.statusBar().showMessage(f"Đã điền sản phẩm: {product.name}", 3500)
 
+    def _on_table_product_applied(self, row: int, product_value: object) -> None:
+        """Học alias khi một dòng OCR được người dùng chọn lại sản phẩm."""
+        if self._suppress_product_alias_signal or not isinstance(product_value, Product):
+            return
+        item = self.editor.model.item_at(row)
+        if item is None or not item.ocr_source_text.strip():
+            return
+        if self._learn_product_alias(item.ocr_source_text, product_value):
+            self.editor.model.mark_alias_learned(item.id)
+
+    def _learn_product_alias(self, raw_text: str, product: Product) -> bool:
+        """Ghi alias có xác nhận nếu chuỗi OCR đang thuộc sản phẩm khác."""
+        raw_text = raw_text.strip()
+        if not raw_text:
+            return True
+        current = self.product_repository.product_for_exact_alias(raw_text)
+        if current is not None and current.id != product.id:
+            answer = QMessageBox.question(
+                self,
+                "Alias đang thuộc sản phẩm khác",
+                f"“{raw_text}” hiện đang được ghi nhớ cho:\n"
+                f"{current.code} — {current.name}\n\n"
+                f"Chuyển alias này sang {product.code} — {product.name}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        try:
+            self.product_matcher.learn(raw_text, product.id)
+        except Exception as error:
+            QMessageBox.warning(self, "Không thể ghi nhớ ánh xạ", str(error))
+            return False
+        self.statusBar().showMessage(
+            f"Đã học: “{raw_text}” → {product.code} — {product.name}", 6000
+        )
+        return True
+
     @property
     def product_matcher(self) -> ProductMatcher:
         """Engine khớp sản phẩm dựng lười ở lần dùng đầu tiên."""
         if self._product_matcher is None:
-            self._product_matcher = ProductMatcher(self.product_repository)
+            self._product_matcher = ProductMatcher(
+                self.product_repository,
+                ok_threshold=AUTO_MATCH_CONFIDENT_THRESHOLD,
+                warning_threshold=AUTO_MATCH_REVIEW_THRESHOLD,
+            )
         return self._product_matcher
 
     def _schedule_review_refresh(self) -> None:
-        """Hẹn giờ khớp lại (debounce): gõ liên tục chỉ chạy một lượt cuối."""
+        """Hẹn tự khớp/đối soát; gõ liên tục chỉ chạy một lượt cuối."""
         if self._closing:
             # Cell editor còn mở có thể commit dữ liệu trong lúc cửa sổ đang
             # đóng; không hẹn giờ nữa để timer khỏi chạy khi DB đã giải phóng.
             return
+        # Vô hiệu worker đang chạy NGAY khi dữ liệu đổi, không đợi timer 400ms.
+        self._review_generation += 1
+        if self.current_invoice is not None:
+            self.editor.set_review_pending()
         self._review_timer.start()
+
+    @staticmethod
+    def _row_feedback(
+        match: ProductMatchResult, audit: InvoiceAuditResult
+    ) -> RowFeedback | None:
+        messages: list[str] = []
+        level = "ok"
+        if match.status == MATCH_UNKNOWN or match.product is None:
+            level = "error"
+            messages.append("Chưa tìm thấy sản phẩm phù hợp trong danh mục.")
+        elif match.status != MATCH_OK:
+            level = "warning"
+            messages.append(
+                f"Khớp ở mức cần xem lại: {match.product.code} — "
+                f"{match.product.name} ({match.score:.1f}%)."
+            )
+        if audit.status != AUDIT_OK and audit.warning_msg:
+            if audit.status in {AUDIT_UNKNOWN, AUDIT_WARNING_DATA}:
+                level = "error"
+            elif level == "ok":
+                level = "warning"
+            messages.append(audit.warning_msg)
+        if not messages:
+            return None
+        return RowFeedback(level=level, tooltip="\n".join(messages))
 
     def _run_review_refresh(self) -> None:
         """Khớp sản phẩm + đối soát ở luồng nền trên snapshot bảng hiện tại."""
@@ -476,12 +502,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self._clear_review_results()
             return
         invoice_id = self.current_invoice.id
+        table_revision = self.editor.model.revision
         snapshot = self.editor.content_rows()
         if not snapshot:
             self._clear_review_results()
             return
         items = [item for _row, item in snapshot]
-        row_map = [row for row, _item in snapshot]
         matcher = self.product_matcher
         engine = self.business_engine
 
@@ -491,133 +517,72 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         def succeeded(result: object) -> None:
             if generation != self._review_generation:
-                # Đã có lượt khớp mới hơn (hoặc panel vừa bị xóa): bỏ kết quả cũ.
+                # Đã có lượt kiểm tra mới hơn: bỏ kết quả cũ.
                 return
             if self.current_invoice is None or self.current_invoice.id != invoice_id:
                 # Hồ sơ đã đổi trong lúc worker chạy: không đổ dữ liệu hồ sơ cũ.
                 return
+            if self.editor.model.revision != table_revision:
+                # Bảng đã đổi nhưng callback content_changed/timer chưa kịp xử
+                # lý: không hiển thị kết quả của snapshot cũ.
+                return
             matches, audits = result  # type: ignore[misc]
             self._review_matches = list(matches)
-            self._review_items = list(items)
-            self._review_row_map = row_map
-            self.review_panel.show_results(items, matches, audits)
-            self._update_review_tab_titles()
+            assignments = [
+                (
+                    item,
+                    match.product,
+                    RowFeedback(
+                        level="warning",
+                        tooltip=(
+                            "Đã tự khớp ở mức cần xem lại: "
+                            f"{match.product.code} — {match.product.name} "
+                            f"({match.score:.1f}%).\n"
+                            "Hãy kiểm tra lại sản phẩm này."
+                        ),
+                    )
+                    if match.status == MATCH_WARNING
+                    else None,
+                )
+                for item, match in zip(items, matches, strict=True)
+                if item.product_id is None
+                and match.product is not None
+                and (
+                    match.status == MATCH_OK
+                    or (
+                        match.status == MATCH_WARNING
+                        and matcher.warning_threshold
+                        <= match.score
+                        < matcher.ok_threshold
+                    )
+                )
+            ]
+            if assignments and self.editor.model.apply_background_matches(assignments):
+                # content_changed đã hẹn lượt kiểm tra mới cho dữ liệu vừa tự điền.
+                return
+            feedback = {
+                item.id: row_feedback
+                for item, match, audit in zip(items, matches, audits, strict=True)
+                if (row_feedback := self._row_feedback(match, audit)) is not None
+            }
+            self.editor.show_review_feedback(
+                feedback,
+                total=len(items),
+            )
 
         def failed(message: str) -> None:
             if generation != self._review_generation:
                 return
-            self.statusBar().showMessage(f"Không thể khớp sản phẩm: {message}", 6000)
+            self.editor.review_status.setText("Không thể tự kiểm tra dữ liệu")
+            self.statusBar().showMessage(f"Không thể tự kiểm tra: {message}", 6000)
 
         self._start_background(work, succeeded, failed)
 
     def _clear_review_results(self) -> None:
-        """Xóa hai bảng kiểm tra và vô hiệu kết quả nền đang chạy (nếu có)."""
+        """Xóa cảnh báo trực tiếp và vô hiệu kết quả nền đang chạy."""
         self._review_generation += 1
         self._review_matches = []
-        self._review_items = []
-        self._review_row_map = []
-        self.review_panel.clear()
-        self._update_review_tab_titles()
-
-    def _update_review_tab_titles(self) -> None:
-        match_warnings, audit_warnings = self.review_panel.warning_counts()
-        self.data_tabs.setTabText(
-            1,
-            f"{REVIEW_MATCH_TAB_TITLE} ({match_warnings})"
-            if match_warnings
-            else REVIEW_MATCH_TAB_TITLE,
-        )
-        self.data_tabs.setTabText(
-            2,
-            f"{REVIEW_AUDIT_TAB_TITLE} ({audit_warnings})"
-            if audit_warnings
-            else REVIEW_AUDIT_TAB_TITLE,
-        )
-
-    def _confirm_match_suggestion(self, match_row: int) -> None:
-        """Bấm “Xác nhận gợi ý”: học gợi ý hiện có, không có thì mở danh mục."""
-        if not 0 <= match_row < len(self._review_matches):
-            return
-        match = self._review_matches[match_row]
-        if match.product is None:
-            self._choose_product_for_match(match_row)
-            return
-        self._learn_review_match(match_row, match.product)
-
-    def _choose_product_for_match(self, match_row: int) -> None:
-        """Nhấp đúp hoặc “Chọn sản phẩm khác…”: chọn tay từ danh mục rồi học."""
-        if not 0 <= match_row < len(self._review_matches):
-            return
-        # Chụp raw_text + item snapshot TRƯỚC exec(): trong event loop của
-        # dialog modal, timer debounce vẫn nổ và callback worker vẫn được
-        # giao nên _review_matches/_review_items có thể bị thay bằng bộ kết
-        # quả khác; tra lại match_row sau exec() sẽ học alias của SAI dòng.
-        raw_text = self._review_matches[match_row].raw_text
-        snapshot_item = (
-            self._review_items[match_row]
-            if match_row < len(self._review_items)
-            else None
-        )
-        dialog = ProductCatalogDialog(
-            self.product_repository, select_mode=True, parent=self
-        )
-        # Dialog chọn cũng có nút "Nhập từ Excel…" nên vẫn phải nạp lại cache.
-        dialog.catalog_changed.connect(self._on_catalog_changed)
-        dialog.search.setText(raw_text)
-        dialog.refresh()
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        product = dialog.selected_product()
-        if product is not None:
-            self._apply_learned_product(raw_text, snapshot_item, product)
-
-    def _learn_review_match(self, match_row: int, product: Product) -> None:
-        """Học alias rồi áp sản phẩm vào đúng dòng của bảng nhập liệu."""
-        if not 0 <= match_row < len(self._review_matches):
-            return
-        raw_text = self._review_matches[match_row].raw_text
-        snapshot_item = (
-            self._review_items[match_row]
-            if match_row < len(self._review_items)
-            else None
-        )
-        self._apply_learned_product(raw_text, snapshot_item, product)
-
-    def _apply_learned_product(
-        self, raw_text: str, snapshot_item: InvoiceItem | None, product: Product
-    ) -> None:
-        """Học alias cho raw_text rồi áp sản phẩm vào dòng tìm lại theo danh tính.
-
-        Không tin chỉ số dòng đã snapshot: bảng có thể đã đổi cấu trúc trong
-        lúc kết quả khớp còn hiển thị (debounce 400ms chưa nổ) nên chỉ số cũ
-        vẫn trong biên nhưng trỏ nhầm dòng. Dòng đích được tìm lại theo id +
-        mô tả của item snapshot; không tìm được thì chỉ học alias và khớp lại,
-        tuyệt đối không ghi đè dòng khác.
-        """
-        try:
-            self.product_matcher.learn(raw_text, product.id)
-        except Exception as error:
-            QMessageBox.warning(self, "Không thể ghi nhớ ánh xạ", str(error))
-            return
-        table_row = (
-            self.editor.model.row_for_item(snapshot_item)
-            if snapshot_item is not None
-            else -1
-        )
-        # apply_product phát content_changed → editor.changed → _mark_dirty
-        # và _schedule_review_refresh (khớp lại sau khi áp).
-        if table_row >= 0 and self.editor.model.apply_product(table_row, product):
-            self.statusBar().showMessage(
-                f"Đã học: “{raw_text}” → {product.code} — {product.name}", 6000
-            )
-        else:
-            # Dòng không còn tìm lại được (bảng vừa đổi): chỉ khớp lại cho đúng.
-            self.statusBar().showMessage(
-                f"Đã học: “{raw_text}” → {product.code} — {product.name}; "
-                "bảng đã thay đổi nên không điền lại dòng",
-                6000,
-            )
-            self._schedule_review_refresh()
+        self.editor.clear_review_feedback()
 
     def _refresh_invoice_list(self, select_id: str | None = None) -> None:
         self._changing_selection = True
@@ -728,6 +693,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self.current_invoice is None:
             self.statusBar().showMessage("Chưa có hồ sơ để lưu", 3000)
             return False
+        alias_candidates = self.editor.alias_learning_candidates()
         try:
             self.current_invoice = self.repository.save(self.invoice_info.invoice_value())
             saved_items = self.repository.replace_items(
@@ -738,8 +704,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return False
         self.invoice_info.set_invoice(self.current_invoice)
         self.editor.set_invoice_items(self.current_invoice.id, saved_items)
+        for candidate in alias_candidates:
+            if candidate.product_id is None:
+                continue
+            product = self.product_repository.get(candidate.product_id)
+            if product is not None:
+                self._learn_product_alias(candidate.ocr_source_text, product)
         # Lưu xong bảng được nạp lại (dòng trống bị dồn): khớp lại để ánh xạ
-        # dòng khớp ↔ dòng bảng không bị lỗi thời.
+        # và cảnh báo ngầm không bị lỗi thời.
         self._schedule_review_refresh()
         self.dirty = False
         self._confirm_reviewed_images(self.current_invoice.id)
@@ -874,6 +846,36 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             ocr_status=image.ocr_status,
             ocr_confidence=image.ocr_confidence,
         )
+        self._sync_ocr_image_edit_lock()
+
+    def _begin_image_edit(self) -> None:
+        if self._ocr_blocks_selected_image_edit():
+            self.statusBar().showMessage(
+                "Ảnh này đang được nhận dạng OCR; hãy đợi hoàn tất", 3500
+            )
+            return
+        super()._begin_image_edit()
+
+    def _rotate_image_edit(self, degrees: int) -> None:
+        if self._ocr_blocks_selected_image_edit():
+            self.statusBar().showMessage(
+                "Ảnh này đang được nhận dạng OCR; hãy đợi hoàn tất", 3500
+            )
+            return
+        super()._rotate_image_edit(degrees)
+
+    def _ocr_blocks_selected_image_edit(self) -> bool:
+        return (
+            self._ocr_pending
+            and self._selected_image is not None
+            and self._selected_image.id == self._ocr_image_id
+        )
+
+    def _sync_ocr_image_edit_lock(self) -> None:
+        locked = self._ocr_blocks_selected_image_edit()
+        self.image_viewer.set_image_edit_locked(locked)
+        if self._editing_image is None:
+            self.remove_image_button.setEnabled(not locked)
 
     def _load_edit_recipe(self, image: InvoiceImage) -> ImageEditRecipe:
         return self.image_service.recipe_for(image)
@@ -925,6 +927,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self.image_viewer.set_edit_busy(False)
                 QMessageBox.critical(self, "Không thể lưu ảnh", "Kết quả lưu ảnh không hợp lệ.")
                 return
+            self._ocr_applied_images.discard(updated.id)
             self._finish_image_edit(updated)
             self.statusBar().showMessage(
                 "Đã lưu ảnh xử lý; ảnh gốc được giữ nguyên", 4000
@@ -963,6 +966,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         except Exception as error:
             QMessageBox.critical(self, "Không thể khôi phục", str(error))
             return
+        self._ocr_applied_images.discard(updated.id)
         self._finish_image_edit(updated)
 
     def _finish_image_edit(self, image: InvoiceImage) -> None:
@@ -973,9 +977,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.image_viewer.set_edit_mode(False)
         self._set_image_edit_locked(False)
         self._show_selected_image(image)
-        item = self.image_list.currentItem()
-        if item is not None:
-            item.setData(Qt.ItemDataRole.UserRole, image)
+        self._refresh_image_entry(image)
 
     def _set_image_edit_locked(self, locked: bool) -> None:
         self.invoice_list.setEnabled(not locked)
@@ -989,9 +991,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
     def _configure_ocr(self) -> bool:
         """Mở dialog Cấu hình OCR; trả về True khi người dùng xác nhận."""
-        profile_path = migrate_legacy_api_profiles(self.data_dir)
         dialog = OcrConfigDialog(
-            ApiProfileStore(profile_path),
             OcrApiClient(),
             current=self._ocr_config,
             parent=self,
@@ -1001,26 +1001,53 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         config = dialog.result_config()
         if config is None:
             return False
+        try:
+            self.ocr_settings_store.save(config)
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                "Không thể lưu cấu hình OCR",
+                str(error),
+            )
+            return False
         self._ocr_config = config
-        self.statusBar().showMessage("Đã cập nhật cấu hình OCR cho phiên này", 3000)
+        self.statusBar().showMessage("Đã lưu cấu hình OCR", 3000)
         return True
 
     def _request_ocr(self) -> None:
         image = self._selected_image
         if not isinstance(image, InvoiceImage) or self.current_invoice is None:
             return
+        if self._editing_image is not None:
+            QMessageBox.information(
+                self,
+                "Ảnh đang chỉnh sửa",
+                "Hãy lưu hoặc hủy chỉnh sửa ảnh trước khi nhận dạng OCR.",
+            )
+            return
         if self._ocr_pending:
             self.statusBar().showMessage(
                 "Đang nhận dạng OCR một ảnh khác, vui lòng đợi hoàn tất", 3000
             )
             return
-        if self._ocr_config is None and not self._configure_ocr():
+        if (
+            self._ocr_config is None
+            or not self._ocr_config.api_key.strip()
+        ) and not self._configure_ocr():
             return
         config = self._ocr_config
         if config is None:
             return
 
         payload = self.repository.get_image_ocr_payload(image.id)
+        if (
+            payload is not None
+            and payload.source_edit_version != image.edit_version
+        ):
+            # Payload cũ/không rõ phiên bản tuyệt đối không được áp lên pixels
+            # hiện tại. update_image_edit đã xóa payload trong luồng bình
+            # thường; nhánh này bảo vệ dữ liệu nâng cấp hoặc chỉnh từ bên ngoài.
+            payload = None
         if payload is not None and payload.original_ocr_json.strip():
             box = QMessageBox(self)
             box.setWindowTitle("Ảnh đã có kết quả OCR")
@@ -1049,6 +1076,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         """Gửi ảnh lên API OCR ở luồng nền; capture image/invoice tại thời điểm bấm."""
         invoice_id = image.invoice_id
         input_path = self.image_service.ocr_input_path(image)
+        source_edit_version = image.edit_version
+        try:
+            # Chụp bytes trước khi giao worker để input là bất biến; file
+            # processed-v cũ có thể bị dọn khi một thao tác chỉnh ảnh hoàn tất.
+            image_bytes = input_path.read_bytes()
+        except OSError as error:
+            message = f"Không thể đọc ảnh để nhận dạng OCR: {error}"
+            self._update_image_ocr_state(image.id, "error", message=message[:OCR_MESSAGE_LIMIT])
+            QMessageBox.warning(self, "Không thể nhận dạng OCR", message)
+            return
         profile = config.profile
         api_key = config.api_key
         self._set_ocr_running(True, image.id)
@@ -1058,7 +1095,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         )
 
         def work() -> object:
-            image_bytes = input_path.read_bytes()
             return OcrApiClient().run(
                 profile,
                 image_bytes,
@@ -1072,13 +1108,25 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         def succeeded(result: object) -> None:
             self._set_ocr_running(False)
-            if self.repository.get_image(image.id) is None:
+            current_image = self.repository.get_image(image.id)
+            if current_image is None:
                 # Ảnh (hoặc cả hồ sơ) đã bị xóa trong lúc chờ API: bỏ kết
                 # quả, không INSERT payload cho image_id không còn tồn tại
                 # (PRAGMA foreign_keys=ON sẽ ném IntegrityError).
                 self.statusBar().showMessage(
                     f"Ảnh “{image.original_name}” đã bị xóa trong lúc nhận "
                     "dạng; bỏ qua kết quả OCR",
+                    6000,
+                )
+                return
+            if current_image.edit_version != source_edit_version:
+                self._update_image_ocr_state(
+                    image.id,
+                    "pending",
+                    message="Ảnh đã thay đổi trong lúc OCR; hãy nhận dạng lại.",
+                )
+                self.statusBar().showMessage(
+                    f"Ảnh “{image.original_name}” đã thay đổi; bỏ kết quả OCR cũ",
                     6000,
                 )
                 return
@@ -1091,11 +1139,22 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 image.id,
                 original_json=result.canonical.to_json(),
                 raw_response=result.exchange.raw_response,
+                source_edit_version=source_edit_version,
             )
             self._handle_ocr_result(image, invoice_id, result.canonical)
 
         def failed(message: str) -> None:
             self._set_ocr_running(False)
+            current_image = self.repository.get_image(image.id)
+            if current_image is None:
+                return
+            if current_image.edit_version != source_edit_version:
+                self._update_image_ocr_state(
+                    image.id,
+                    "pending",
+                    message="Ảnh đã thay đổi trong lúc OCR; hãy nhận dạng lại.",
+                )
+                return
             summary = message.strip()[:OCR_MESSAGE_LIMIT] or "Lỗi không xác định."
             self._update_image_ocr_state(image.id, "error", message=summary)
             QMessageBox.warning(self, "Không thể nhận dạng OCR", summary)
@@ -1134,6 +1193,31 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return
         self._apply_ocr_result(image, invoice_id, result)
 
+    def _matched_ocr_rows(
+        self, result: OcrTableResult
+    ) -> tuple[list[dict[str, object]], int]:
+        """Chuẩn hóa và tự áp sản phẩm cho các kết quả khớp mức OK."""
+        matches = self.product_matcher.match_rows(result.rows)
+        prepared: list[dict[str, object]] = []
+        matched_count = 0
+        for row, match in zip(result.rows, matches, strict=True):
+            values = row.to_dict()
+            values["ocr_source_text"] = row.description
+            if match.status == MATCH_OK and match.product is not None:
+                product = match.product
+                values.update(
+                    {
+                        "product_id": product.id,
+                        "description": product.name,
+                        "product_code": product.code or row.product_code,
+                        "unit": product.unit or row.unit,
+                        "unit_price": product.unit_price or row.unit_price,
+                    }
+                )
+                matched_count += 1
+            prepared.append(values)
+        return prepared, matched_count
+
     def _apply_ocr_result(
         self, image: InvoiceImage, invoice_id: str, result: OcrTableResult
     ) -> None:
@@ -1166,12 +1250,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                     "Đã lưu kết quả OCR; bảng giữ nguyên dữ liệu hiện tại", 5000
                 )
                 return
-        self.editor.apply_ocr_rows([row.to_dict() for row in result.rows])
+        rows, matched_count = self._matched_ocr_rows(result)
+        self.editor.apply_ocr_rows(rows)
         self._mark_dirty()
         # Kết quả đã thật sự vào bảng: khi lưu hồ sơ mới được phép 'confirmed'.
         self._ocr_applied_images.add(image.id)
         self._update_image_ocr_state(image.id, "review", confidence=confidence)
-        message = f"OCR nhận dạng {len(result.rows)} dòng"
+        message = (
+            f"OCR nhận dạng {len(result.rows)} dòng"
+            f" • tự khớp {matched_count} sản phẩm"
+        )
         if result.warnings:
             message += f" • {len(result.warnings)} cảnh báo"
         self.statusBar().showMessage(message, 6000)
@@ -1225,6 +1313,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._ocr_pending = running
         self._ocr_image_id = image_id if running else None
         self.image_viewer.set_ocr_locked(running)
+        self._sync_ocr_image_edit_lock()
 
     def _delete_selected_image(self) -> None:
         item = self.image_list.currentItem()
@@ -1232,6 +1321,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return
         image = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(image, InvoiceImage):
+            return
+        if self._ocr_pending and image.id == self._ocr_image_id:
+            self.statusBar().showMessage(
+                "Không thể xóa ảnh đang được nhận dạng OCR", 3500
+            )
             return
         answer = QMessageBox.question(
             self,
@@ -1436,8 +1530,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             # _drop_background_results chặn qua cờ _closing.
             self._review_timer.stop()
             self._abort_pending_ocr()
-            # Chỉ đóng cửa sổ lô khi thực sự thoát (user không bấm Cancel).
-            self._close_batch_window()
             event.accept()
         else:
             event.ignore()

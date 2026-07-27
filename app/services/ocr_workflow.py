@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from app.ocr_lab.models import OCR_TABLE_FIELDS, OcrTableResult
+from app.ocr.models import OCR_TABLE_FIELDS, OcrTableResult
 from app.services.invoice_business_engine import (
     AUDIT_OK,
     AUDIT_UNKNOWN,

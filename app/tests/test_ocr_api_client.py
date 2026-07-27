@@ -5,12 +5,12 @@ import unittest
 from email.message import Message
 from unittest.mock import patch
 
-from app.ocr_lab.api_client import (
+from app.ocr.api_client import (
     OcrApiClient,
     derive_google_models_endpoint,
     derive_models_endpoint,
 )
-from app.ocr_lab.models import ApiProfile, built_in_profiles
+from app.ocr.models import ApiProfile, built_in_profiles
 
 
 class _FakeResponse:
@@ -57,7 +57,7 @@ class OcrApiClientTest(unittest.TestCase):
 
         self.assertEqual("secret", request.get_header("X-api-key"))
         self.assertEqual(
-            "InvoiceOCR-ApiLab/1.0",
+            "InvoiceManager-OCR/1.0",
             request.get_header("User-agent"),
         )
         self.assertEqual("aW1hZ2UtYnl0ZXM=", body["image_data"])
@@ -256,7 +256,7 @@ class OcrApiClientTest(unittest.TestCase):
         self.assertEqual("https://example.test/v1/models", result.endpoint)
         self.assertEqual("Bearer secret", request.get_header("Authorization"))
         self.assertEqual(
-            "InvoiceOCR-ApiLab/1.0",
+            "InvoiceManager-OCR/1.0",
             request.get_header("User-agent"),
         )
 

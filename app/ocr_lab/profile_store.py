@@ -1,27 +1,9 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
-from app.ocr_lab.models import ApiProfile
-
-
-def migrate_legacy_api_profiles(data_dir: Path | str) -> Path:
-    """Trả về đường dẫn api_profiles.json trong thư mục dữ liệu app chính.
-
-    Nếu file chưa tồn tại mà bản cũ của OCR API Lab (thư mục OcrApiLab
-    cùng cha) có sẵn thì sao chép một lần sang vị trí mới; không bao giờ
-    ghi đè file đã có ở vị trí mới.
-    """
-    target = Path(data_dir) / "api_profiles.json"
-    if target.exists():
-        return target
-    legacy = Path(data_dir).parent / "OcrApiLab" / "api_profiles.json"
-    if legacy.is_file():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(legacy, target)
-    return target
+from app.ocr.models import ApiProfile
 
 
 class ApiProfileStore:

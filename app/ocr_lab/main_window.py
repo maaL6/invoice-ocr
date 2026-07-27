@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QCloseEvent,
@@ -46,8 +46,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.ocr_lab.api_client import ModelListResult, OcrApiClient, OcrRunResult
-from app.ocr_lab.models import (
+from app.ocr.api_client import ModelListResult, OcrApiClient, OcrRunResult
+from app.ocr.models import (
     DEFAULT_TABLE_PROMPT,
     OCR_TABLE_FIELDS,
     ApiProfile,
@@ -147,10 +147,6 @@ class BatchExportPreparation:
 
 
 class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow):
-    # Phát sau khi nhập bảng giá Excel thành công: cửa sổ chính dùng chung
-    # ProductRepository phải nạp lại cache ProductMatcher của nó.
-    catalog_changed = Signal()
-
     _DETECT_BUSY_MESSAGE = "Đang tìm vùng bảng/tờ giấy…"
     _DETECT_DONE_MESSAGE = "Đã gợi ý bốn góc; hãy kéo sát vùng bảng cần OCR"
     _DETECT_DONE_TIMEOUT = 5000
@@ -945,6 +941,17 @@ class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindo
         self.choose_match_button.setEnabled(enabled and has_matches)
         self.copy_match_json_button.setEnabled(has_matches)
 
+    def reload_product_catalog(self) -> None:
+        """Nạp lại cache và tính lại kết quả trong phiên Lab hiện tại."""
+        if self.product_matcher is not None:
+            self.product_matcher.reload_cache()
+        self._refresh_catalog_status()
+        self._run_product_matching()
+
+    def _catalog_dialog_changed(self) -> None:
+        """Nhập Excel từ dialog chọn sản phẩm phải làm mới phiên Lab."""
+        self.reload_product_catalog()
+
     def _import_product_catalog(self) -> None:
         if self.product_repository is None or self.product_matcher is None:
             return
@@ -993,7 +1000,6 @@ class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindo
         except Exception as error:
             QMessageBox.critical(self, "Không thể nhập danh mục", str(error))
             return
-        self.catalog_changed.emit()
         self._refresh_catalog_status()
         self._run_product_matching()
         QMessageBox.information(
@@ -1085,6 +1091,7 @@ class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindo
             select_mode=True,
             parent=self,
         )
+        dialog.catalog_changed.connect(self._catalog_dialog_changed)
         dialog.search.setText(self._match_results[row].raw_text)
         dialog.refresh()
         if dialog.exec() != QDialog.DialogCode.Accepted:

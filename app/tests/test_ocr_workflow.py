@@ -4,7 +4,7 @@ import unittest
 from decimal import Decimal
 
 from app.domain.product import Product
-from app.ocr_lab.models import OcrTableResult, OcrTableRow
+from app.ocr.models import OcrTableResult, OcrTableRow
 from app.services.invoice_business_engine import (
     AUDIT_OK,
     AUDIT_WARNING_PRICE,

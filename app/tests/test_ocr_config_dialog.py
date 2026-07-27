@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import dataclasses
+import json
 import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,14 +18,10 @@ from PySide6.QtWidgets import (  # noqa: E402
     QMessageBox,
 )
 
-from app.ocr_lab.api_client import ModelListResult, OcrApiError  # noqa: E402
-from app.ocr_lab.models import (  # noqa: E402
-    DEFAULT_TABLE_PROMPT,
-    ApiProfile,
-    built_in_profiles,
-)
-from app.ocr_lab.profile_store import ApiProfileStore  # noqa: E402
-from app.ui.ocr_config_dialog import OcrConfigDialog, OcrRunConfig  # noqa: E402
+from app.ocr.api_client import ModelListResult, OcrApiError  # noqa: E402
+from app.ocr.models import DEFAULT_TABLE_PROMPT, ApiProfile, built_in_profiles  # noqa: E402
+from app.ocr.settings import OcrRunConfig, OcrSettingsStore  # noqa: E402
+from app.ui.ocr_config_dialog import OcrConfigDialog  # noqa: E402
 
 
 class _FakeApiClient:
@@ -44,22 +41,27 @@ class _FakeApiClient:
         )
 
 
+class _MemoryCredentialStore:
+    def __init__(self) -> None:
+        self.value = ""
+
+    def read(self) -> str:
+        return self.value
+
+    def write(self, value: str) -> None:
+        self.value = value
+
+
 class OcrConfigDialogTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.store = ApiProfileStore(Path(self.temporary.name) / "profiles.json")
         self.api_client = _FakeApiClient()
-
-    def tearDown(self) -> None:
-        self.temporary.cleanup()
 
     def _dialog(self, current: OcrRunConfig | None = None) -> OcrConfigDialog:
         dialog = OcrConfigDialog(
-            self.store,
             self.api_client,  # type: ignore[arg-type]
             current=current,
         )
@@ -73,180 +75,134 @@ class OcrConfigDialogTest(unittest.TestCase):
             if not dialog._background_tasks:
                 return
             time.sleep(0.01)
-        self.fail("Tác vụ tải danh sách model không hoàn tất.")
+        self.fail("Tác vụ kiểm tra kết nối không hoàn tất.")
 
-    def _select_gemini(self, dialog: OcrConfigDialog) -> ApiProfile:
+    def _select_provider(self, dialog: OcrConfigDialog, mode: str) -> ApiProfile:
         index = next(
             i
-            for i in range(dialog.profile_combo.count())
-            if getattr(dialog.profile_combo.itemData(i), "id", "")
-            == "preset-google-gemini"
+            for i in range(dialog.provider_combo.count())
+            if getattr(dialog.provider_combo.itemData(i), "request_mode", "") == mode
         )
-        dialog.profile_combo.setCurrentIndex(index)
-        profile = dialog.profile_combo.itemData(index)
+        dialog.provider_combo.setCurrentIndex(index)
+        profile = dialog.provider_combo.itemData(index)
         assert isinstance(profile, ApiProfile)
         return profile
 
-    def _click_ok(self, dialog: OcrConfigDialog) -> None:
-        dialog.button_box.button(QDialogButtonBox.StandardButton.Ok).click()
+    def _click_save(self, dialog: OcrConfigDialog) -> None:
+        dialog.button_box.button(QDialogButtonBox.StandardButton.Save).click()
 
-    def test_dialog_defaults_show_presets_and_saved_profiles(self) -> None:
-        saved = dataclasses.replace(
-            built_in_profiles()[0],
-            id="user-1",
-            name="Profile đã lưu",
-            endpoint="https://example.test/v1/chat/completions",
-            model="vision-mini",
-            built_in=False,
-        )
-        self.store.save(saved)
-
+    def test_dialog_exposes_one_active_provider_without_prompt_editor(self) -> None:
         dialog = self._dialog()
 
-        presets = built_in_profiles()
-        self.assertEqual(len(presets) + 1, dialog.profile_combo.count())
-        self.assertEqual(
-            f"{presets[0].name} (preset)", dialog.profile_combo.itemText(0)
-        )
-        self.assertEqual(
-            "Profile đã lưu",
-            dialog.profile_combo.itemText(dialog.profile_combo.count() - 1),
-        )
-        self.assertEqual(DEFAULT_TABLE_PROMPT, dialog.prompt_editor.toPlainText())
-        self.assertEqual("", dialog.api_key.text())
-        self.assertIn("không được lưu", dialog.key_hint.text())
+        self.assertEqual(len(built_in_profiles()), dialog.provider_combo.count())
+        self.assertFalse(hasattr(dialog, "prompt_editor"))
+        self.assertIn("Credential Manager", dialog.key_hint.text())
+        self.assertEqual(QDialog.DialogCode.Rejected, dialog.result())
 
-    def test_selecting_a_profile_fills_model_and_prompt(self) -> None:
+    def test_selecting_gemini_fills_endpoint_model_and_timeout(self) -> None:
         dialog = self._dialog()
+        profile = self._select_provider(dialog, "google_gemini")
 
-        profile = self._select_gemini(dialog)
+        self.assertEqual(profile.endpoint, dialog.endpoint.text())
+        self.assertEqual(profile.model, dialog.model.currentText())
+        self.assertEqual(profile.timeout_seconds, dialog.timeout_seconds.value())
 
-        self.assertEqual("gemini-3.5-flash", dialog.model.currentText())
-        self.assertEqual(profile.prompt_text, dialog.prompt_editor.toPlainText())
-
-    def test_ok_requires_endpoint_model_and_api_key(self) -> None:
+    def test_save_requires_endpoint_model_and_api_key(self) -> None:
         dialog = self._dialog()
-        self._select_gemini(dialog)
+        self._select_provider(dialog, "google_gemini")
         dialog.api_key.clear()
 
         with patch.object(QMessageBox, "warning", return_value=None) as warning:
-            self._click_ok(dialog)
+            self._click_save(dialog)
 
         self.assertTrue(warning.called)
         self.assertIn("API key", warning.call_args.args[2])
         self.assertIsNone(dialog.result_config())
-        self.assertNotEqual(QDialog.DialogCode.Accepted, dialog.result())
 
-        # Preset OpenAI-compatible không có endpoint sẵn → cũng bị chặn.
-        dialog.profile_combo.setCurrentIndex(0)
-        dialog.api_key.setText("sk-test")
-        dialog.model.setEditText("vision-model")
-        with patch.object(QMessageBox, "warning", return_value=None) as warning:
-            self._click_ok(dialog)
-        self.assertTrue(warning.called)
-        self.assertIn("endpoint", warning.call_args.args[2])
-        self.assertIsNone(dialog.result_config())
-
-    def test_fetch_models_populates_the_editable_model_combo(self) -> None:
+    def test_connection_populates_models_and_keeps_current_model(self) -> None:
         dialog = self._dialog()
-        self._select_gemini(dialog)
+        self._select_provider(dialog, "google_gemini")
         dialog.api_key.setText("key-abc")
 
-        dialog.fetch_models_button.click()
-        # Request chạy nền: nút bị khóa ngay, giao diện không bị chặn.
-        self.assertFalse(dialog.fetch_models_button.isEnabled())
-        self._wait_for_background(dialog)
-        self.assertTrue(dialog.fetch_models_button.isEnabled())
+        with patch.object(QMessageBox, "information", return_value=None):
+            dialog.test_connection_button.click()
+            self._wait_for_background(dialog)
 
         profile, api_key = self.api_client.calls[0]
         self.assertEqual("google_gemini", profile.request_mode)
         self.assertEqual("key-abc", api_key)
-        # Model đang nhập được giữ lại ở đầu danh sách nếu API không trả về nó.
-        self.assertEqual(3, dialog.model.count())
-        self.assertEqual("gemini-3.5-flash", dialog.model.itemText(0))
-        self.assertEqual("vision-large", dialog.model.itemText(1))
         self.assertEqual("gemini-3.5-flash", dialog.model.currentText())
+        self.assertEqual(3, dialog.model.count())
 
-    def test_fetch_models_failure_shows_warning_and_keeps_model(self) -> None:
+    def test_connection_failure_keeps_form_editable(self) -> None:
         dialog = self._dialog()
-        self._select_gemini(dialog)
+        self._select_provider(dialog, "google_gemini")
+        dialog.api_key.setText("bad-key")
         self.api_client.error = "API models trả HTTP 401"
 
         with patch.object(QMessageBox, "warning", return_value=None) as warning:
-            dialog.fetch_models_button.click()
+            dialog.test_connection_button.click()
             self._wait_for_background(dialog)
 
         self.assertTrue(warning.called)
         self.assertIn("HTTP 401", warning.call_args.args[2])
-        self.assertEqual("gemini-3.5-flash", dialog.model.currentText())
-        self.assertTrue(dialog.fetch_models_button.isEnabled())
+        self.assertTrue(dialog.test_connection_button.isEnabled())
 
-    def test_result_config_applies_edited_model_and_prompt(self) -> None:
-        dialog = self._dialog()
-        preset = self._select_gemini(dialog)
-        dialog.api_key.setText("sk-session")
-        dialog.model.setEditText("gemini-custom")
-        dialog.prompt_editor.setPlainText("Prompt tùy chỉnh cho phiên")
-
-        self._click_ok(dialog)
-
-        config = dialog.result_config()
-        self.assertIsNotNone(config)
-        assert config is not None
-        self.assertEqual(QDialog.DialogCode.Accepted, dialog.result())
-        self.assertEqual("sk-session", config.api_key)
-        self.assertEqual("gemini-custom", config.profile.model)
-        self.assertEqual("Prompt tùy chỉnh cho phiên", config.profile.prompt_text)
-        # Phần còn lại của profile giữ nguyên theo preset.
-        self.assertEqual(preset.id, config.profile.id)
-        self.assertEqual(preset.endpoint, config.profile.endpoint)
-        self.assertEqual(preset.api_key_header, config.profile.api_key_header)
-
-    def test_reopening_with_current_restores_the_previous_session(self) -> None:
+    def test_result_uses_fixed_prompt_and_restores_saved_config(self) -> None:
         preset = next(
             profile
             for profile in built_in_profiles()
-            if profile.id == "preset-google-gemini"
+            if profile.request_mode == "google_gemini"
         )
         current = OcrRunConfig(
-            profile=dataclasses.replace(
-                preset,
-                model="gemini-x",
-                prompt_text="Prompt phiên trước",
+            profile=ApiProfile.from_dict(
+                {
+                    **preset.to_dict(),
+                    "id": "production-google_gemini",
+                    "model": "gemini-custom",
+                    "timeout_seconds": 45,
+                }
             ),
-            api_key="key-phien-truoc",
+            api_key="saved-key",
         )
-
         dialog = self._dialog(current=current)
 
-        selected = dialog.profile_combo.currentData()
-        self.assertEqual("preset-google-gemini", selected.id)
-        self.assertEqual("gemini-x", dialog.model.currentText())
-        self.assertEqual("key-phien-truoc", dialog.api_key.text())
-        self.assertEqual("Prompt phiên trước", dialog.prompt_editor.toPlainText())
+        self.assertEqual("gemini-custom", dialog.model.currentText())
+        self.assertEqual("saved-key", dialog.api_key.text())
+        self.assertEqual(45, dialog.timeout_seconds.value())
+        self._click_save(dialog)
 
-        self._click_ok(dialog)
-        config = dialog.result_config()
-        assert config is not None
-        self.assertEqual(current, config)
+        result = dialog.result_config()
+        assert result is not None
+        self.assertEqual(DEFAULT_TABLE_PROMPT, result.profile.prompt_text)
+        self.assertEqual("saved-key", result.api_key)
 
-    def test_restore_keeps_a_profile_that_was_deleted_from_the_store(self) -> None:
-        deleted = dataclasses.replace(
-            built_in_profiles()[0],
-            id="user-da-xoa",
-            name="Profile đã xóa",
-            endpoint="https://example.test/v1/chat/completions",
-            model="vision-old",
-            built_in=False,
-        )
-        current = OcrRunConfig(profile=deleted, api_key="key-1")
 
-        dialog = self._dialog(current=current)
+class OcrSettingsStoreTest(unittest.TestCase):
+    def test_api_key_is_not_written_to_json(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ocr_settings.json"
+            credential = _MemoryCredentialStore()
+            store = OcrSettingsStore(path, credential_store=credential)
+            profile = next(
+                profile
+                for profile in built_in_profiles()
+                if profile.request_mode == "google_gemini"
+            )
+            profile = replace(
+                profile,
+                id="production-google_gemini",
+                built_in=False,
+            )
+            config = OcrRunConfig(profile=profile, api_key="secret-key")
 
-        selected = dialog.profile_combo.currentData()
-        self.assertEqual("user-da-xoa", selected.id)
-        self.assertEqual("vision-old", dialog.model.currentText())
-        self.assertEqual("key-1", dialog.api_key.text())
+            store.save(config)
+            decoded = json.loads(path.read_text(encoding="utf-8"))
+            loaded = store.load()
+
+            self.assertNotIn("secret-key", json.dumps(decoded))
+            self.assertEqual("secret-key", credential.value)
+            self.assertEqual(config, loaded)
 
 
 if __name__ == "__main__":

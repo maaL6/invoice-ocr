@@ -278,6 +278,9 @@ class ImageViewer(QFrame):
         # Khóa riêng cho nút OCR: giữ nút tắt khi một ảnh đang nhận dạng,
         # kể cả khi người dùng đổi ảnh làm _set_tools_enabled chạy lại.
         self._ocr_locked = False
+        # Ảnh đang được gửi OCR không được bắt đầu chỉnh/reset cùng lúc; khóa
+        # này chỉ áp cho ảnh đích, ảnh khác vẫn có thể xem bình thường.
+        self._image_edit_locked = False
 
         self.title = QLabel(title)
         self.title.setObjectName("panelTitle")
@@ -473,10 +476,13 @@ class ImageViewer(QFrame):
             self.reset_edit_button,
             self.cancel_edit_button,
             self.save_edit_button,
-            self.rotate_left_button,
-            self.rotate_right_button,
         ):
             widget.setEnabled(not busy)
+        edit_enabled = (
+            not busy and not self._image_edit_locked and not self._pixmap.isNull()
+        )
+        self.rotate_left_button.setEnabled(edit_enabled)
+        self.rotate_right_button.setEnabled(edit_enabled)
 
     def set_crop_points(self, points: tuple[tuple[float, float], ...]) -> None:
         self.crop_button.blockSignals(True)
@@ -519,17 +525,26 @@ class ImageViewer(QFrame):
         self._ocr_locked = locked
         self.ocr_button.setEnabled(not locked and not self._pixmap.isNull())
 
+    def set_image_edit_locked(self, locked: bool) -> None:
+        """Khóa thao tác làm đổi pixels của ảnh đang được gửi OCR."""
+        self._image_edit_locked = locked
+        enabled = not locked and not self._pixmap.isNull()
+        self.rotate_left_button.setEnabled(enabled)
+        self.rotate_right_button.setEnabled(enabled)
+        self.edit_button.setEnabled(enabled)
+
     def _set_tools_enabled(self, enabled: bool) -> None:
         for widget in (
             self.zoom_out_button,
             self.zoom_in_button,
             self.fit_button,
             self.actual_size_button,
-            self.rotate_left_button,
-            self.rotate_right_button,
-            self.edit_button,
         ):
             widget.setEnabled(enabled)
+        edit_enabled = enabled and not self._image_edit_locked
+        self.rotate_left_button.setEnabled(edit_enabled)
+        self.rotate_right_button.setEnabled(edit_enabled)
+        self.edit_button.setEnabled(edit_enabled)
         self.ocr_button.setEnabled(enabled and not self._ocr_locked)
 
     def _update_zoom_label(self, percent: int) -> None:

@@ -156,11 +156,12 @@ class ProductMatcher:
         unit_price: str = "",
         specification: str = "",
         limit: int = 5,
+        _cache: _CatalogCache | None = None,
     ) -> ProductMatchResult:
         # Chụp cache MỘT lần cho trọn lượt khớp: learn()/reload_cache() ở
         # luồng UI chỉ gán tham chiếu _cache mới nên không xé lẻ dữ liệu
         # mà worker nền đang đọc.
-        cache = self._cache
+        cache = _cache if _cache is not None else self._cache
         normalized = normalize_product_text(raw_text)
         if not normalized:
             return ProductMatchResult(raw_text, normalized, MATCH_UNKNOWN, "EMPTY", 0.0)
@@ -171,9 +172,15 @@ class ProductMatcher:
 
         exact_choices = cache.exact_aliases.get(normalized, ())
         if exact_choices:
+            # Quyết định người dùng đã xác nhận phải thắng tên canonical trùng
+            # chuỗi. Alias canonical vẫn được giữ trong DB để không làm mất tên
+            # gốc của sản phẩm, nhưng không cạnh tranh với vòng tự học.
+            confirmed_choices = tuple(
+                choice for choice in exact_choices if choice.source == "ocr_confirmed"
+            )
             ranked = self._rank_choices(
                 normalized,
-                exact_choices,
+                confirmed_choices or exact_choices,
                 unit=unit,
                 unit_price=unit_price,
                 specification=specification,
@@ -267,6 +274,10 @@ class ProductMatcher:
         )
 
     def match_rows(self, rows: Iterable[object]) -> list[ProductMatchResult]:
+        # Một hóa đơn phải được khớp trên đúng một phiên bản danh mục. Nếu UI
+        # reload cache giữa chừng, toàn bộ các dòng của lượt này vẫn dùng
+        # snapshot đã chụp; lượt kế tiếp mới dùng danh mục mới.
+        cache = self._cache
         results: list[ProductMatchResult] = []
         for row in rows:
             description = str(getattr(row, "description", ""))
@@ -282,6 +293,7 @@ class ProductMatcher:
                     unit=str(getattr(row, "unit", "")),
                     unit_price=str(getattr(row, "unit_price", "")),
                     specification=str(getattr(row, "specification", "")),
+                    _cache=cache,
                 )
             )
         return results

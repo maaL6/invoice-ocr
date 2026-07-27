@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import app.services.product_matcher as product_matcher_module
@@ -101,6 +102,22 @@ class ProductMatcherTest(unittest.TestCase):
         self.assertEqual(100, next_time.score)
         self.assertEqual(target.id, next_time.product.id)  # type: ignore[union-attr]
 
+    def test_confirmed_alias_wins_without_removing_other_product_canonical_name(
+        self,
+    ) -> None:
+        target = next(
+            product
+            for product in self.repository.list_all()
+            if product.name == "Bút ký Pentel" and product.unit_price == "65000"
+        )
+
+        self.matcher.learn("Băng dính 2cm", target.id)
+        result = self.matcher.match_item("Băng dính 2cm")
+
+        self.assertEqual(MATCH_OK, result.status)
+        self.assertEqual(target.id, result.product.id)  # type: ignore[union-attr]
+        self.assertEqual(3, self.matcher.product_count)
+
     def test_reload_cache_mid_match_keeps_a_consistent_snapshot(self) -> None:
         """learn()/reload_cache() ở luồng UI giữa lượt khớp không được xé cache.
 
@@ -131,6 +148,40 @@ class ProductMatcherTest(unittest.TestCase):
         self.assertEqual(MATCH_OK, result.status)
         self.assertEqual("Bút ký Pentel", result.product.name)  # type: ignore[union-attr]
         # Sau reload, các lượt khớp mới thấy danh mục rỗng như kỳ vọng.
+        self.assertEqual(0, self.matcher.product_count)
+
+    def test_match_rows_uses_one_cache_snapshot_for_the_whole_invoice(self) -> None:
+        """Reload sau dòng đầu không được làm dòng sau dùng danh mục khác."""
+        original_match_item = self.matcher.match_item
+        original_catalog = self.repository.list_matching_catalog
+        calls = 0
+
+        def match_and_reload(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            result = original_match_item(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                self.repository.list_matching_catalog = lambda: []  # type: ignore[method-assign]
+                self.matcher.reload_cache()
+            return result
+
+        try:
+            with mock.patch.object(self.matcher, "match_item", match_and_reload):
+                results = self.matcher.match_rows(
+                    [
+                        SimpleNamespace(
+                            description="bot ky pentel", unit_price="48000"
+                        ),
+                        SimpleNamespace(
+                            description="bang dinh 2cm", unit_price="8000"
+                        ),
+                    ]
+                )
+        finally:
+            self.repository.list_matching_catalog = original_catalog  # type: ignore[method-assign]
+
+        self.assertEqual(2, len(results))
+        self.assertTrue(all(result.product is not None for result in results))
         self.assertEqual(0, self.matcher.product_count)
 
     def test_cached_matching_stays_fast_for_a_small_business_catalog(self) -> None:
