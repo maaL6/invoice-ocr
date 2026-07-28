@@ -103,14 +103,14 @@ class HistoryDialog(QDialog):
             if item:
                 item.setData(Qt.ItemDataRole.UserRole, invoice.id)
 
-def _filter(self) -> None:
-    text = self.search_input.text().strip().lower()
-    for row in range(self.table.rowCount()):
-        visible = not text or any(
-            text in ((item.text() if (item := self.table.item(row, col)) else "").lower())
-            for col in range(self.table.columnCount())
-        )
-        self.table.setRowHidden(row, not visible)
+    def _filter(self) -> None:
+        text = self.search_input.text().strip().lower()
+        for row in range(self.table.rowCount()):
+            visible = not text or any(
+                (self.table.item(row, col).text() or "").lower().find(text) >= 0
+                for col in range(self.table.columnCount())
+            )
+            self.table.setRowHidden(row, not visible)
 
     def _on_selection_changed(self) -> None:
         rows = self.table.selectionModel().selectedRows()
