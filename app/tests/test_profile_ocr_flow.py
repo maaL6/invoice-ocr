@@ -473,10 +473,11 @@ class ProfileOcrFlowTest(unittest.TestCase):
 
         self.window.image_list.setCurrentRow(1)
         self.app.processEvents()
-        # set_image_data bật lại các nút khác nhưng nút OCR phải giữ khóa.
+        # OCR mới xử lý toàn bộ ảnh chưa nhận dạng; ảnh thứ hai cũng đã nằm
+        # trong hàng đợi nên cả OCR lẫn chỉnh sửa/xóa đều phải giữ khóa.
         self.assertFalse(self.window.image_viewer.ocr_button.isEnabled())
-        self.assertTrue(self.window.image_viewer.edit_button.isEnabled())
-        self.assertTrue(self.window.remove_image_button.isEnabled())
+        self.assertFalse(self.window.image_viewer.edit_button.isEnabled())
+        self.assertFalse(self.window.remove_image_button.isEnabled())
 
         self.window.image_list.setCurrentRow(0)
         self.app.processEvents()

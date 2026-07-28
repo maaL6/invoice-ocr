@@ -49,7 +49,7 @@ class InvoiceEditor(QFrame):
         header.addWidget(hint)
 
         self.document_number = QLineEdit()
-        self.document_number.setPlaceholderText("Ví dụ: HD-00125")
+        self.document_number.setPlaceholderText("Ví dụ: Hồ sơ xuất kho Quý 2")
         self.document_date = QDateEdit()
         self.document_date.setCalendarPopup(True)
         self.document_date.setDisplayFormat("dd/MM/yyyy")
@@ -70,9 +70,9 @@ class InvoiceEditor(QFrame):
         for column in range(4):
             form.setColumnStretch(column, 1)
 
-        self._add_field(form, 0, 0, "Số hóa đơn", self.document_number, 2)
+        self._add_field(form, 0, 0, "Tên hồ sơ", self.document_number, 2)
         self._add_field(form, 0, 2, "Ngày hóa đơn", self.document_date)
-        self._add_field(form, 1, 0, "Đơn vị bán", self.seller, 2)
+        self._add_field(form, 1, 0, "Tên đơn vị", self.seller, 2)
         self._add_field(form, 1, 2, "Mã số thuế", self.tax_code)
         self._add_field(form, 2, 0, "Địa chỉ", self.address, 3)
 

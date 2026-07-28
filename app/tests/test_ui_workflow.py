@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app.database.connection import Database  # noqa: E402
 from app.database.repositories import InvoiceRepository  # noqa: E402
+from app.domain.invoice import InvoiceItem  # noqa: E402
 from app.domain.product import ProductImportRow  # noqa: E402
 from app.services.image_service import ImageService  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
@@ -81,6 +82,114 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual(1, self.window.image_list.count())
         self.assertEqual("HD-CHUA-LUU", self.window.invoice_info.document_number.text())
 
+    def test_switching_images_persists_each_table_and_private_metadata(self) -> None:
+        self.window._create_invoice()
+        second_image = self.source_image.with_name("hoa-don-2.png")
+        second_image.write_bytes(self.source_image.read_bytes())
+        self.window._import_images([self.source_image, second_image])
+        self._wait_for_background()
+        self.window.image_list.setCurrentRow(0)
+        self.app.processEvents()
+
+        model = self.window.editor.model
+        description_column = model.column_for_key("description")
+        model.setData(model.index(0, description_column), "Sản phẩm ảnh một")
+        self.window.image_date_input.setText("28.7.2026")
+        self.window.image_note_input.setText("Kho A")
+
+        self.window.image_list.setCurrentRow(1)
+        self.app.processEvents()
+        model.setData(model.index(0, description_column), "Sản phẩm ảnh hai")
+        self.window.image_note_input.setText("Kho B")
+        self.window.image_list.setCurrentRow(0)
+        self.app.processEvents()
+
+        self.assertEqual(
+            "Sản phẩm ảnh một", model.data(model.index(0, description_column))
+        )
+        self.assertEqual("28.7.2026", self.window.image_date_input.text())
+        self.assertEqual("Kho A", self.window.image_note_input.text())
+        images = self.window.repository.list_images(self.window.current_invoice.id)
+        self.assertEqual("Kho A", images[0].note_text)
+        self.assertEqual("Kho B", images[1].note_text)
+
+    def test_each_profile_shows_only_its_own_images(self) -> None:
+        self.window._create_invoice()
+        first_invoice_id = self.window.current_invoice.id
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        self.assertTrue(self.window._save_current())
+
+        self.window._create_invoice()
+        second_invoice_id = self.window.current_invoice.id
+        second_image = self.source_image.with_name("anh-ho-so-hai.png")
+        second_image.write_bytes(self.source_image.read_bytes())
+        self.window._import_images([second_image])
+        self._wait_for_background()
+        self.assertTrue(self.window._save_current())
+
+        self.assertTrue(self.window._load_invoice(first_invoice_id))
+        self.assertEqual(1, self.window.image_list.count())
+        self.assertIn("hoa-don.png", self.window.image_list.item(0).text())
+
+        self.assertTrue(self.window._load_invoice(second_invoice_id))
+        self.assertEqual(1, self.window.image_list.count())
+        self.assertIn("anh-ho-so-hai.png", self.window.image_list.item(0).text())
+        self.assertNotIn("hoa-don.png", self.window.image_list.item(0).text())
+
+    def test_profile_with_empty_first_image_does_not_move_later_image_rows(self) -> None:
+        invoice = self.window.repository.create()
+        second_source = self.source_image.with_name("anh-thu-hai.png")
+        second_source.write_bytes(self.source_image.read_bytes())
+        imported, errors = self.window.image_service.import_images(
+            invoice.id, [self.source_image, second_source]
+        )
+        self.assertEqual([], errors)
+        self.window.repository.replace_items(
+            invoice.id,
+            [
+                InvoiceItem(
+                    id="second-image-item",
+                    invoice_id=invoice.id,
+                    image_id=imported[1].id,
+                    line_number=1,
+                    description="Chỉ thuộc ảnh thứ hai",
+                )
+            ],
+            image_id=imported[1].id,
+        )
+
+        self.assertTrue(self.window._load_invoice(invoice.id))
+
+        self.assertEqual(
+            [], self.window.repository.list_items(invoice.id, image_id=imported[0].id)
+        )
+        later_items = self.window.repository.list_items(
+            invoice.id, image_id=imported[1].id
+        )
+        self.assertEqual(["second-image-item"], [item.id for item in later_items])
+
+    def test_unchanged_image_switch_does_not_rewrite_sqlite_rows(self) -> None:
+        self.window._create_invoice()
+        second_image = self.source_image.with_name("hoa-don-2.png")
+        second_image.write_bytes(self.source_image.read_bytes())
+        self.window._import_images([self.source_image, second_image])
+        self._wait_for_background()
+        self.window.image_list.setCurrentRow(0)
+        self.app.processEvents()
+
+        with patch.object(
+            self.window.repository,
+            "replace_items",
+            wraps=self.window.repository.replace_items,
+        ) as replace_items:
+            self.window.image_list.setCurrentRow(1)
+            self.app.processEvents()
+            self.window.image_list.setCurrentRow(0)
+            self.app.processEvents()
+
+        self.assertEqual(0, replace_items.call_count)
+
     def test_general_information_is_saved_and_reopened(self) -> None:
         self.window._create_invoice()
         invoice_id = self.window.current_invoice.id
@@ -88,11 +197,8 @@ class MainWindowWorkflowTest(unittest.TestCase):
         info.document_number.setText("HD-2026-018")
         info.document_date.setDate(QDate(2026, 7, 18))
         info.seller.setText("Công ty Minh Anh")
-        info.receiver.setText("Kho trung tâm")
+        info.address.setText("Kho trung tâm")
         info.tax_code.setText("0312345678")
-        info.creator.setText("Nguyễn An")
-        info.status.setCurrentIndex(info.status.findData("in_progress"))
-        info.notes.setText("Đã kiểm tra ảnh gốc")
 
         self.assertTrue(self.window._save_current())
         self.window._load_invoice(invoice_id)
@@ -100,8 +206,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("HD-2026-018", self.window.current_invoice.document_number)
         self.assertEqual("2026-07-18", self.window.current_invoice.document_date)
         self.assertEqual("Công ty Minh Anh", self.window.invoice_info.seller.text())
-        self.assertEqual("Kho trung tâm", self.window.invoice_info.receiver.text())
-        self.assertEqual("in_progress", self.window.invoice_info.status.currentData())
+        self.assertEqual("Kho trung tâm", self.window.invoice_info.address.text())
 
     def test_general_information_panel_can_be_collapsed(self) -> None:
         self.window._create_invoice()
@@ -507,12 +612,17 @@ class MainWindowWorkflowTest(unittest.TestCase):
 
     def test_double_click_keeps_existing_text_without_selecting_all(self) -> None:
         self.window._create_invoice()
+        self.window.product_repository.import_rows(
+            [ProductImportRow(1, "Giấy A4", unit="Ram", unit_price="70000")],
+            source_path="bang-gia.xlsx",
+            sheet_name="Bảng giá",
+        )
         self.window.show()
         self.app.processEvents()
         model = self.window.editor.model
         table = self.window.editor.table
         index = model.index(0, model.column_for_key("description"))
-        model.setData(index, "Noi dung can sua tiep")
+        model.setData(index, "Giấy")
         table.setCurrentIndex(index)
         table.setFocus()
         self.app.processEvents()
@@ -525,10 +635,15 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.app.processEvents()
 
         editor = self.app.focusWidget()
-        self.assertIsInstance(editor, TableCellEditor)
-        self.assertEqual("Noi dung can sua tiep", editor.text())
+        self.assertIsInstance(editor, ProductSuggestionEditor)
+        self.assertEqual("Giấy", editor.text())
         self.assertEqual(0, editor.selectionLength())
         self.assertGreater(editor.cursorPosition(), 0)
+        self.assertTrue(editor.completer.popup().isVisible())
+        self.assertGreater(editor.completer.completionModel().rowCount(), 0)
+        self.assertEqual(
+            "Giấy A4", editor.completer.completionModel().index(0, 0).data()
+        )
 
     def test_copy_paste_and_delete_rectangular_cells(self) -> None:
         self.window._create_invoice()

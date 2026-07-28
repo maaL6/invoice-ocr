@@ -210,6 +210,8 @@ class InvoiceTableModel(QAbstractTableModel):
         if column.key in {"description", "product_code", "unit"}:
             self._match_review_feedback.pop(item.id, None)
         setattr(item, column.key, text)
+        if column.key == "unit_price" and item.product_id is not None:
+            item.price_overridden = 1
         self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
         if had_feedback:
             self.dataChanged.emit(
@@ -278,6 +280,7 @@ class InvoiceTableModel(QAbstractTableModel):
         new_item.amount = source.amount
         new_item.notes = source.notes
         new_item.product_id = source.product_id
+        new_item.price_overridden = source.price_overridden
         self.beginInsertRows(QModelIndex(), insert_position, insert_position)
         self._items.insert(insert_position, new_item)
         self._renumber_items()
@@ -428,7 +431,7 @@ class InvoiceTableModel(QAbstractTableModel):
                 if quantity is not None and unit_price is not None:
                     item.amount = _format_decimal(quantity * unit_price)
             items.append(item)
-        self.load_items(self.invoice_id, items)
+        self.load_items(self.invoice_id, items, image_id=self.image_id)
         self.content_changed.emit()
 
     def row_for_item(self, reference: InvoiceItem) -> int:
@@ -469,6 +472,7 @@ class InvoiceTableModel(QAbstractTableModel):
         item.product_code = product.code
         item.unit = product.unit
         item.unit_price = product.unit_price
+        item.price_overridden = 0
         self.recalculate_amount(row, clear_when_incomplete=True)
         first = self.index(row, self.column_for_key("description"))
         last = self.index(row, self.column_for_key("unit_price"))
@@ -481,6 +485,25 @@ class InvoiceTableModel(QAbstractTableModel):
             )
         if row == len(self._items) - 1:
             self.ensure_row_count(len(self._items) + 1)
+        self._revision += 1
+        self.content_changed.emit()
+        self.product_applied.emit(row, product)
+        return True
+
+    def confirm_product(self, row: int, product: Product) -> bool:
+        """Duyệt sản phẩm hiện tại mà không ghi đè giá người dùng đã sửa."""
+        if not 0 <= row < len(self._items):
+            return False
+        item = self._items[row]
+        if item.product_id != product.id:
+            return False
+        self._row_feedback.pop(item.id, None)
+        self._match_review_feedback.pop(item.id, None)
+        self.dataChanged.emit(
+            self.index(row, 0),
+            self.index(row, len(INVOICE_COLUMNS) - 1),
+            [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+        )
         self._revision += 1
         self.content_changed.emit()
         self.product_applied.emit(row, product)
@@ -511,6 +534,7 @@ class InvoiceTableModel(QAbstractTableModel):
             item.product_code = product.code
             item.unit = product.unit
             item.unit_price = product.unit_price
+            item.price_overridden = 0
             quantity = _decimal_value(item.actual_quantity)
             unit_price = _decimal_value(item.unit_price, money=True)
             if quantity is not None and unit_price is not None:
@@ -557,10 +581,23 @@ class InvoiceTableModel(QAbstractTableModel):
         )
 
     def _combined_feedback(self, item_id: str) -> RowFeedback | None:
+        item = next((candidate for candidate in self._items if candidate.id == item_id), None)
+        price_override_feedback = (
+            RowFeedback(
+                level="error",
+                tooltip=(
+                    "Đơn giá đã được người dùng sửa thủ công; thành tiền được "
+                    "tính theo đơn giá đã sửa và sẽ được giữ khi xuất Excel."
+                ),
+            )
+            if item is not None and bool(item.price_overridden)
+            else None
+        )
         match_feedback = self._match_review_feedback.get(item_id)
         feedback_items = [
             feedback
             for feedback in (
+                price_override_feedback,
                 match_feedback,
                 self._row_feedback.get(item_id),
             )
@@ -571,9 +608,13 @@ class InvoiceTableModel(QAbstractTableModel):
         # Một dòng vừa được tự sửa ở mức 50–80 luôn giữ nền vàng "nên xem lại"
         # như cam kết giao diện; lỗi đối soát đi kèm vẫn nằm đầy đủ trong tooltip.
         level = (
-            match_feedback.level
-            if match_feedback is not None
-            else feedback_items[0].level
+            price_override_feedback.level
+            if price_override_feedback is not None
+            else (
+                match_feedback.level
+                if match_feedback is not None
+                else feedback_items[0].level
+            )
         )
         messages = list(
             dict.fromkeys(
@@ -596,6 +637,15 @@ class InvoiceTableModel(QAbstractTableModel):
 
     def mark_alias_learned(self, item_id: str) -> None:
         self._alias_dirty_item_ids.discard(item_id)
+
+    def feedback_count(self) -> int:
+        return len(
+            {
+                item.id
+                for item in self._items
+                if self._combined_feedback(item.id) is not None
+            }
+        )
 
     @staticmethod
     def column_for_key(key: str) -> int:
@@ -679,6 +729,7 @@ class TableCellEditor(QLineEdit):
             return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             direction = -1 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+            self.setProperty("confirmRow", True)
             self.cell_navigation_requested.emit(direction, 0, False)
             event.accept()
             return
@@ -835,12 +886,13 @@ class ProductSuggestionEditor(TableCellEditor):
                         return True
         return super().event(event)
 
-    def _refresh_suggestions(self) -> None:
-        if len(normalize_product_text(self.text())) < 2:
-            self.completer.popup().hide()
-            return
+    def _refresh_suggestions(self, force_all: bool = False) -> None:
+        query = self.text().strip()
         try:
-            products = self.repository.suggest_products(self.text(), limit=32)
+            if force_all or len(normalize_product_text(query)) < 2:
+                products = self.repository.list_all(limit=32)
+            else:
+                products = self.repository.suggest_products(query, limit=32)
         except Exception:
             self.completer.popup().hide()
             return
@@ -868,6 +920,10 @@ class ProductSuggestionEditor(TableCellEditor):
         self.completer.complete()
         first = self._suggestion_model.index(0, 0)
         self.completer.popup().setCurrentIndex(first)
+
+    def show_suggestions(self) -> None:
+        self._suggestion_timer.stop()
+        self._refresh_suggestions(force_all=False)
 
     def _activate_index(self, index: QModelIndex) -> None:
         suggestion = index.data(Qt.ItemDataRole.UserRole)
@@ -1057,6 +1113,11 @@ class SelectAllDelegate(QStyledItemDelegate):
 
         self.commitData.emit(editor)
         self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+        if bool(editor.property("confirmRow")) and hasattr(
+            table, "_confirm_product_at_row"
+        ):
+            editor.setProperty("confirmRow", False)
+            table._confirm_product_at_row(current_row)  # type: ignore[attr-defined]
 
         def activate_target() -> None:
             if wrap:
@@ -1108,6 +1169,7 @@ class InvoiceTableView(QTableView):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.product_repository = product_repository
         # Tránh focus indicator màu cam không nhất quán của Windows native style.
         self._spreadsheet_style = QStyleFactory.create("Fusion")
         if self._spreadsheet_style is not None:
@@ -1242,6 +1304,9 @@ class InvoiceTableView(QTableView):
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            current = self.currentIndex()
+            if current.isValid():
+                self._confirm_product_at_row(current.row())
             direction = -1 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
             target = self._vertical_target(direction)
             if target.isValid():
@@ -1254,11 +1319,29 @@ class InvoiceTableView(QTableView):
             self._insert_row_at(insert_row)
             event.accept()
             return
-        if event.matches(QKeySequence("Ctrl+D")):
+        if (
+            event.key() == Qt.Key.Key_D
+            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
             self._duplicate_current_row()
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def _confirm_product_at_row(self, row: int) -> bool:
+        model = self.model()
+        if (
+            not isinstance(model, InvoiceTableModel)
+            or self.product_repository is None
+        ):
+            return False
+        item = model.item_at(row)
+        if item is None or item.product_id is None:
+            return False
+        product = self.product_repository.get(item.product_id)
+        if product is None:
+            return False
+        return model.confirm_product(row, product)
 
     def _duplicate_current_row(self) -> None:
         model = self.model()
@@ -1293,6 +1376,8 @@ class InvoiceTableView(QTableView):
             )
             editor.setCursorPosition(cursor_position)
             editor.deselect()
+            if isinstance(editor, ProductSuggestionEditor):
+                editor.show_suggestions()
 
         QTimer.singleShot(0, continue_editing)
 

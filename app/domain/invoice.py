@@ -60,6 +60,8 @@ class InvoiceImage:
     original_checksum: str = ""
     edit_version: int = 0
     updated_at: str = ""
+    document_date: str = ""
+    note_text: str = ""
 
 
 @dataclass(slots=True)
@@ -95,6 +97,9 @@ class InvoiceItem:
     # Mô tả nguyên bản API OCR trả về. Giá trị này không đổi khi app điền
     # tên sản phẩm chuẩn, nhờ đó lựa chọn sửa của người dùng học đúng alias.
     ocr_source_text: str = ""
+    # Cờ bền vững: chỉ bật khi người dùng trực tiếp sửa ô đơn giá trong bảng.
+    # Không suy luận từ chênh lệch bảng giá để tránh tô đỏ dữ liệu chưa hề được sửa.
+    price_overridden: int = 0
 
     def has_content(self) -> bool:
         return any(

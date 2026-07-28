@@ -107,6 +107,18 @@ class InvoiceRepository:
             ).fetchone()
         return self._image_from_row(row) if row else None
 
+    def image_name_exists(self, invoice_id: str, original_name: str) -> bool:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM invoice_images
+                WHERE invoice_id = ? AND original_name = ? COLLATE NOCASE
+                LIMIT 1
+                """,
+                (invoice_id, original_name.strip()),
+            ).fetchone()
+        return row is not None
+
     def add_image(
         self,
         invoice_id: str,
@@ -182,6 +194,44 @@ class InvoiceRepository:
                 "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
             ).fetchone()
         return self._image_from_row(row) if row else None
+
+    def update_image_metadata(
+        self, image_id: str, *, document_date: str, note_text: str
+    ) -> InvoiceImage | None:
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images
+                SET document_date = ?, note_text = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (document_date.strip(), note_text.strip(), utc_now(), image_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        return self._image_from_row(row) if row else None
+
+    def save_image_order(self, invoice_id: str, image_ids: list[str]) -> None:
+        with self.database.connect() as connection:
+            existing = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT id FROM invoice_images WHERE invoice_id = ?", (invoice_id,)
+                ).fetchall()
+            }
+            if set(image_ids) != existing or len(image_ids) != len(existing):
+                raise ValueError("Danh sách thứ tự ảnh không khớp hồ sơ hiện tại.")
+            for display_order, image_id in enumerate(image_ids):
+                connection.execute(
+                    "UPDATE invoice_images SET display_order = ? WHERE id = ? AND invoice_id = ?",
+                    (display_order, image_id, invoice_id),
+                )
+            connection.execute(
+                "UPDATE invoices SET updated_at = ? WHERE id = ?", (utc_now(), invoice_id)
+            )
 
     def reset_stale_ocr_processing(self, *, message: str = "") -> int:
         """Trả ảnh kẹt 'processing' về 'pending' khi mở lại ứng dụng.
@@ -340,7 +390,7 @@ class InvoiceRepository:
 
     def list_items(self, invoice_id: str, image_id: str | None = None) -> list[InvoiceItem]:
         with self.database.connect() as connection:
-            if image_id:
+            if image_id is not None:
                 rows = connection.execute(
                     """
                     SELECT * FROM invoice_items
@@ -359,6 +409,29 @@ class InvoiceRepository:
                     (invoice_id,),
                 ).fetchall()
         return [self._item_from_row(row) for row in rows]
+
+    def move_legacy_items_to_image(self, invoice_id: str, image_id: str) -> int:
+        """Gắn các dòng cũ chưa có image_id vào ảnh đầu tiên, không tạo lại id."""
+        with self.database.connect() as connection:
+            target_count = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM invoice_items
+                    WHERE invoice_id = ? AND image_id = ?
+                    """,
+                    (invoice_id, image_id),
+                ).fetchone()[0]
+            )
+            if target_count:
+                return 0
+            cursor = connection.execute(
+                """
+                UPDATE invoice_items SET image_id = ?
+                WHERE invoice_id = ? AND image_id = ''
+                """,
+                (image_id, invoice_id),
+            )
+        return cursor.rowcount
 
     def replace_items(self, invoice_id: str, items: list[InvoiceItem], image_id: str = "") -> list[InvoiceItem]:
         """Lưu ảnh chụp hiện tại của bảng trong một transaction."""
@@ -389,14 +462,15 @@ class InvoiceRepository:
                     notes=item.notes,
                     product_id=item.product_id,
                     ocr_source_text=item.ocr_source_text,
+                    price_overridden=int(bool(item.price_overridden)),
                 )
                 connection.execute(
                     """
                     INSERT INTO invoice_items(
                         id, invoice_id, image_id, line_number, description, product_code, unit,
                         requested_quantity, actual_quantity, unit_price, amount, notes,
-                        product_id, ocr_source_text
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        product_id, ocr_source_text, price_overridden
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         saved.id,
@@ -413,6 +487,7 @@ class InvoiceRepository:
                         saved.notes,
                         saved.product_id,
                         saved.ocr_source_text,
+                        saved.price_overridden,
                     ),
                 )
                 saved_items.append(saved)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import QSize, QTimer, Qt
@@ -12,6 +14,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -41,12 +44,12 @@ from app.services.invoice_business_engine import (
     AUDIT_WARNING_DATA,
     InvoiceAuditResult,
     InvoiceBusinessEngine,
+    parse_decimal,
 )
 from app.services.invoice_excel_export import (
     InvoiceExcelExportService,
     InvoiceExportMetadata,
     InvoiceExportRow,
-    export_stt_values,
     next_available_export_path,
 )
 from app.services.product_matcher import (
@@ -62,8 +65,8 @@ from app.ui.image_viewer import ImageViewer, OCR_STATUS_LABELS
 from app.ui.invoice_editor import InvoiceEditor
 from app.ui.invoice_table import InvoiceTableEditor, RowFeedback
 from app.ui.ocr_config_dialog import OcrConfigDialog
-from app.ui.batch_ocr_dialog import BatchOcrDialog
 from app.ui.history_dialog import HistoryDialog
+from app.ui.export_selection_dialog import ExportSelectionDialog
 from app.ui.product_catalog import ProductCatalogDialog
 
 from app.ocr.models import mime_type_for_path
@@ -78,6 +81,21 @@ REVIEW_DEBOUNCE_MS = 400
 # cảnh báo vàng; chỉ từ 90 điểm mới được xem là khớp chắc chắn.
 AUTO_MATCH_REVIEW_THRESHOLD = 50.0
 AUTO_MATCH_CONFIDENT_THRESHOLD = 90.0
+
+
+@dataclass(frozen=True, slots=True)
+class _BatchOcrInput:
+    image: InvoiceImage
+    image_bytes: bytes
+    input_name: str
+    mime_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class _BatchOcrOutcome:
+    image: InvoiceImage
+    result: OcrRunResult | None = None
+    error: str = ""
 
 
 def _mean_ocr_confidence(rows: tuple[OcrTableRow, ...]) -> float | None:
@@ -122,12 +140,17 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._changing_selection = False
         self._selected_image: InvoiceImage | None = None
         self._active_image_id: str = ""
+        self._persisted_table_revision = -1
+        self._thumbnail_icon_cache: dict[tuple[str, str], QIcon] = {}
+        self._image_preview_cache: dict[tuple[str, int], bytes] = {}
         self._editing_image: InvoiceImage | None = None
         self._edit_recipe = ImageEditRecipe()
         self._init_background_dispatch()
         self._preview_generation = 0
+        self._image_display_generation = 0
         self._image_save_pending = False
         self._image_import_pending = False
+        self._syncing_image_metadata = False
 
         self.setWindowTitle("Quản lý hóa đơn")
         self.setMinimumSize(1200, 680)
@@ -147,6 +170,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.image_list.setSpacing(4)
         self.image_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.image_list.setWordWrap(True)
+        self.image_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.image_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.image_list.model().rowsMoved.connect(
+            lambda *_args: QTimer.singleShot(0, self._persist_image_order)
+        )
         self.image_list.currentItemChanged.connect(self._image_selected)
 
         self.add_image_button = QPushButton("+ Thêm ảnh")
@@ -154,6 +182,15 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.remove_image_button = QPushButton("Xóa ảnh")
         self.remove_image_button.setObjectName("subtleButton")
         self.remove_image_button.clicked.connect(self._delete_selected_image)
+        self.sort_images_button = QPushButton("Sắp xếp theo tên")
+        self.sort_images_button.setObjectName("subtleButton")
+        self.sort_images_button.clicked.connect(self._sort_images_by_name)
+        self.image_date_input = QLineEdit()
+        self.image_date_input.setPlaceholderText("Ngày của ảnh (không bắt buộc): dd.mm.yyyy")
+        self.image_date_input.editingFinished.connect(self._save_selected_image_metadata)
+        self.image_note_input = QLineEdit()
+        self.image_note_input.setPlaceholderText("Ghi chú của ảnh (không bắt buộc)")
+        self.image_note_input.editingFinished.connect(self._save_selected_image_metadata)
 
         self._sidebar_width = 260
         self.sidebar = self._build_sidebar()
@@ -263,13 +300,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         layout.addLayout(sidebar_header)
         layout.addWidget(invoice_hint)
         layout.addSpacing(6)
-        layout.addWidget(self.invoice_list, 3)
+        layout.addWidget(self.invoice_list, 2)
         layout.addSpacing(12)
         layout.addWidget(image_title)
         layout.addWidget(drop_hint)
         layout.addSpacing(4)
-        layout.addWidget(self.image_list, 2)
+        layout.addWidget(self.image_list, 5)
+        layout.addWidget(self.sort_images_button)
         layout.addLayout(image_buttons)
+        layout.addWidget(self.image_date_input)
+        layout.addWidget(self.image_note_input)
         return panel
 
     def _build_actions(self) -> None:
@@ -325,10 +365,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.history_action.setShortcut(QKeySequence("Ctrl+H"))
         self.history_action.triggered.connect(self._open_history)
 
-        self.batch_ocr_action = QAction("OCR & Xuất hàng loạt…", self)
-        self.batch_ocr_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        self.batch_ocr_action.triggered.connect(self._open_batch_ocr)
-
         self.ocr_config_action = QAction("Cấu hình OCR…", self)
         self.ocr_config_action.triggered.connect(self._configure_ocr)
 
@@ -354,7 +390,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         toolbar.addAction(self.delete_action)
         toolbar.addSeparator()
         toolbar.addAction(self.history_action)
-        toolbar.addAction(self.batch_ocr_action)
         self.addToolBar(toolbar)
 
     def _build_menu(self) -> None:
@@ -369,7 +404,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         file_menu.addAction(self.delete_action)
         file_menu.addSeparator()
         file_menu.addAction(self.history_action)
-        file_menu.addAction(self.batch_ocr_action)
         file_menu.addSeparator()
         file_menu.addAction(self.exit_action)
 
@@ -535,7 +569,13 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         engine = self.business_engine
 
         def work() -> object:
-            matches = matcher.match_rows(items)
+            match_inputs = [
+                replace(item, description=item.ocr_source_text)
+                if item.product_id is not None and item.ocr_source_text.strip()
+                else item
+                for item in items
+            ]
+            matches = matcher.match_rows(match_inputs)
             return matches, engine.process_rows(items, matches)
 
         def succeeded(result: object) -> None:
@@ -592,6 +632,18 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 feedback,
                 total=len(items),
             )
+            active_image = self.repository.get_image(self._active_image_id)
+            if active_image is not None and active_image.ocr_status in {
+                "review",
+                "confirmed",
+            }:
+                warnings = self.editor.model.feedback_count()
+                self._update_image_ocr_state(
+                    active_image.id,
+                    "confirmed" if warnings == 0 else "review",
+                    confidence=active_image.ocr_confidence,
+                    message="" if warnings == 0 else active_image.ocr_message,
+                )
 
         def failed(message: str) -> None:
             if generation != self._review_generation:
@@ -631,21 +683,36 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self.invoice_list.count() == 0:
             self._clear_workspace()
 
-    def _refresh_images(self, select_first: bool = True) -> None:
+    def _refresh_images(
+        self,
+        select_first: bool = True,
+        images: list[InvoiceImage] | None = None,
+    ) -> None:
+        self.image_list.blockSignals(True)
         self.image_list.clear()
         self.image_viewer.clear()
         if self.current_invoice is None:
+            self.image_list.blockSignals(False)
             return
-        for order, image in enumerate(self.repository.list_images(self.current_invoice.id), start=1):
+        image_values = (
+            images
+            if images is not None
+            else self.repository.list_images(self.current_invoice.id)
+        )
+        for order, image in enumerate(image_values, start=1):
             path = self.image_service.thumbnail_path(image)
-            pixmap = QPixmap(str(path))
-            icon = QIcon(
-                pixmap.scaled(
-                    self.image_list.iconSize(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
+            cache_key = (image.id, image.thumbnail_relative_path or image.relative_path)
+            icon = self._thumbnail_icon_cache.get(cache_key)
+            if icon is None:
+                pixmap = QPixmap(str(path))
+                icon = QIcon(
+                    pixmap.scaled(
+                        self.image_list.iconSize(),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
                 )
-            )
+                self._thumbnail_icon_cache[cache_key] = icon
             status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
             item = QListWidgetItem(icon, f"{image.original_name}\n{order:02d} • {status}")
             item.setData(Qt.ItemDataRole.UserRole, image)
@@ -656,16 +723,119 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 details.append(image.ocr_message)
             item.setToolTip("\n".join(details))
             self.image_list.addItem(item)
+        self.image_list.blockSignals(False)
         if select_first and self.image_list.count():
             self.image_list.setCurrentRow(0)
+        elif not self.image_list.count():
+            self._selected_image = None
+            self._load_image_metadata(None)
+
+    def _persist_active_image_items(self) -> None:
+        if self.current_invoice is None or not self._active_image_id:
+            return
+        if self.editor.model.revision == self._persisted_table_revision:
+            return
+        items = self.editor.invoice_items()
+        for item in items:
+            item.image_id = self._active_image_id
+        self.repository.replace_items(
+            self.current_invoice.id, items, image_id=self._active_image_id
+        )
+        self._persisted_table_revision = self.editor.model.revision
+
+    def _save_selected_image_metadata(self) -> None:
+        if self._syncing_image_metadata or self._selected_image is None:
+            return
+        document_date = self.image_date_input.text().strip()
+        note_text = self.image_note_input.text().strip()
+        if (
+            document_date == self._selected_image.document_date
+            and note_text == self._selected_image.note_text
+        ):
+            return
+        updated = self.repository.update_image_metadata(
+            self._selected_image.id,
+            document_date=document_date,
+            note_text=note_text,
+        )
+        if updated is not None:
+            self._selected_image = updated
+            for row in range(self.image_list.count()):
+                item = self.image_list.item(row)
+                image = item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(image, InvoiceImage) and image.id == updated.id:
+                    item.setData(Qt.ItemDataRole.UserRole, updated)
+                    break
+
+    def _load_image_metadata(self, image: InvoiceImage | None) -> None:
+        self._syncing_image_metadata = True
+        try:
+            self.image_date_input.setText(image.document_date if image else "")
+            self.image_note_input.setText(image.note_text if image else "")
+            self.image_date_input.setEnabled(image is not None)
+            self.image_note_input.setEnabled(image is not None)
+        finally:
+            self._syncing_image_metadata = False
+
+    def _persist_image_order(self) -> None:
+        if self.current_invoice is None or self.image_list.count() == 0:
+            return
+        image_ids: list[str] = []
+        for row in range(self.image_list.count()):
+            image = self.image_list.item(row).data(Qt.ItemDataRole.UserRole)
+            if isinstance(image, InvoiceImage):
+                image_ids.append(image.id)
+        if len(image_ids) != self.image_list.count():
+            return
+        try:
+            self.repository.save_image_order(self.current_invoice.id, image_ids)
+        except ValueError:
+            return
+        for row in range(self.image_list.count()):
+            item = self.image_list.item(row)
+            image = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(image, InvoiceImage):
+                image.display_order = row
+                status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
+                item.setText(f"{image.original_name}\n{row + 1:02d} • {status}")
+
+    @staticmethod
+    def _image_name_sort_key(item: QListWidgetItem) -> tuple[object, ...]:
+        image = item.data(Qt.ItemDataRole.UserRole)
+        name = image.original_name if isinstance(image, InvoiceImage) else item.text()
+        return tuple(
+            (0, int(part)) if part.isdigit() else (1, part.casefold())
+            for part in re.split(r"(\d+)", name)
+        )
+
+    def _sort_images_by_name(self) -> None:
+        if self._ocr_pending or self.image_list.count() < 2:
+            return
+        self._persist_active_image_items()
+        selected = self.image_list.currentItem()
+        items = [self.image_list.takeItem(0) for _ in range(self.image_list.count())]
+        items.sort(key=self._image_name_sort_key)
+        self.image_list.blockSignals(True)
+        try:
+            for item in items:
+                self.image_list.addItem(item)
+            if selected is not None:
+                self.image_list.setCurrentItem(selected)
+        finally:
+            self.image_list.blockSignals(False)
+        self._persist_image_order()
+        self.statusBar().showMessage("Đã sắp xếp ảnh theo tên", 3000)
 
     def _create_invoice(self) -> None:
         if not self._can_leave_current():
             return
         invoice = self.repository.create()
         self.current_invoice = invoice
+        self._active_image_id = ""
+        self._selected_image = None
         self.invoice_info.set_invoice(invoice)
         self.editor.set_invoice_items(invoice.id, [])
+        self._persisted_table_revision = self.editor.model.revision
         # Bảng được nạp lại: kết quả OCR đã áp trước đó không còn trong bảng.
         self._ocr_applied_images.clear()
         # Hồ sơ khác: xóa ngay kết quả kiểm tra cũ rồi hẹn giờ khớp lại.
@@ -691,46 +861,52 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.invoice_list.setCurrentItem(previous)
             self._changing_selection = False
             return
-        self._load_invoice(invoice_id)
+        if not self._load_invoice(invoice_id):
+            self._changing_selection = True
+            self.invoice_list.setCurrentItem(previous)
+            self._changing_selection = False
 
-    def _load_invoice(self, invoice_id: str) -> None:
-        invoice = self.repository.get(invoice_id)
-        if invoice is None:
-            QMessageBox.warning(self, "Không tìm thấy", "Hồ sơ này không còn tồn tại.")
-            self._refresh_invoice_list()
-            return
-        self.current_invoice = invoice
-        self.invoice_info.set_invoice(invoice)
-        images = self.repository.list_images(invoice_id)
-        first_image = images[0] if images else None
-        self._active_image_id = first_image.id if first_image else ""
-        # Nạp dòng cho ảnh đang chọn; nếu chưa có thì để bảng trống.
-        image_items = (
-            self.repository.list_items(invoice_id, image_id=self._active_image_id)
-            if first_image
-            else self.repository.list_items(invoice_id)
-        )
-        # Nếu hồ sơ cũ có dòng legacy (image_id = '' trước migration),
-        # migrate chúng sang ảnh đầu tiên một lần.
-        if not image_items and first_image:
-            legacy_items = self.repository.list_items(invoice_id, image_id="")
-            if legacy_items:
-                # Xóa legacy items rồi insert lại với image_id đúng
-                with self.repository.database.connect() as connection:
-                    connection.execute(
-                        "DELETE FROM invoice_items WHERE invoice_id = ? AND image_id = ?",
-                        (invoice_id, ""),
-                    )
-                for item in legacy_items:
-                    item.image_id = first_image.id
-                image_items = self.repository.replace_items(
-                    invoice_id, legacy_items, image_id=first_image.id
+    def _load_invoice(self, invoice_id: str) -> bool:
+        try:
+            invoice = self.repository.get(invoice_id)
+            if invoice is None:
+                QMessageBox.warning(self, "Không tìm thấy", "Hồ sơ này không còn tồn tại.")
+                self._refresh_invoice_list()
+                return False
+            images = self.repository.list_images(invoice_id)
+            first_image = images[0] if images else None
+            active_image_id = first_image.id if first_image else ""
+            image_items = (
+                self.repository.list_items(invoice_id, image_id=active_image_id)
+                if first_image
+                else self.repository.list_items(invoice_id)
+            )
+            if not image_items and first_image:
+                moved = self.repository.move_legacy_items_to_image(
+                    invoice_id, first_image.id
                 )
+                if moved:
+                    image_items = self.repository.list_items(
+                        invoice_id, image_id=first_image.id
+                    )
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Không thể mở hồ sơ", f"Không thể đọc dữ liệu hồ sơ:\n{error}"
+            )
+            return False
+
+        # Chỉ thay workspace sau khi toàn bộ dữ liệu hồ sơ mới đã đọc thành công.
+        self._review_timer.stop()
+        self._selected_image = None
+        self.current_invoice = invoice
+        self._active_image_id = active_image_id
+        self.invoice_info.set_invoice(invoice)
         self.editor.set_invoice_items(
             invoice.id,
             image_items,
             image_id=self._active_image_id,
         )
+        self._persisted_table_revision = self.editor.model.revision
         # Bảng được nạp lại: kết quả OCR đã áp trước đó không còn trong bảng.
         self._ocr_applied_images.clear()
         # Hồ sơ khác: xóa ngay kết quả kiểm tra cũ rồi hẹn giờ khớp lại.
@@ -738,8 +914,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._schedule_review_refresh()
         self.dirty = False
         self._update_window_title()
-        self._refresh_images()
+        self._refresh_images(images=images)
         self.statusBar().showMessage("Đã mở hồ sơ", 2500)
+        return True
 
     def _save_current(self) -> bool:
         if self.current_invoice is None:
@@ -762,6 +939,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.editor.set_invoice_items(
             self.current_invoice.id, saved_items, image_id=self._active_image_id
         )
+        self._persisted_table_revision = self.editor.model.revision
         for candidate in alias_candidates:
             if candidate.product_id is None:
                 continue
@@ -853,6 +1031,18 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self._image_import_pending = False
             self._set_image_edit_locked(self._editing_image is not None)
             if self.current_invoice is not None and self.current_invoice.id == invoice_id:
+                if imported and not self._active_image_id:
+                    self._active_image_id = imported[0].id
+                    current_items = self.editor.invoice_items()
+                    for current_item in current_items:
+                        current_item.image_id = self._active_image_id
+                    self.repository.replace_items(
+                        invoice_id,
+                        current_items,
+                        image_id=self._active_image_id,
+                    )
+                    self.editor.model.image_id = self._active_image_id
+                    self._persisted_table_revision = self.editor.model.revision
                 self._refresh_images(select_first=False)
                 if imported:
                     self.image_list.setCurrentRow(
@@ -879,17 +1069,27 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         )
 
     def _image_selected(
-        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+        self, current: QListWidgetItem | None, previous: QListWidgetItem | None
     ) -> None:
+        previous_image = (
+            previous.data(Qt.ItemDataRole.UserRole) if previous is not None else None
+        )
+        if (
+            isinstance(previous_image, InvoiceImage)
+            and previous_image.id == self._active_image_id
+        ):
+            self._save_selected_image_metadata()
+            self._persist_active_image_items()
         if current is None:
             self._selected_image = None
             self.image_viewer.clear()
+            self._load_image_metadata(None)
             return
         image = current.data(Qt.ItemDataRole.UserRole)
         if not isinstance(image, InvoiceImage):
             return
         self._selected_image = image
-        self._show_selected_image(image)
+        self._load_image_metadata(image)
         if self.current_invoice and image.id != self._active_image_id:
             self._active_image_id = image.id
             self.editor.set_invoice_items(
@@ -897,25 +1097,66 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self.repository.list_items(self.current_invoice.id, image_id=image.id),
                 image_id=image.id,
             )
-            self._schedule_review_refresh()
+            self._persisted_table_revision = self.editor.model.revision
+        self._show_selected_image(image)
         # Làm mới review feedback để đảm bảo dữ liệu còn chính xác khi
         # người dùng chuyển ảnh giữa các lần OCR.
         self._schedule_review_refresh()
 
     def _show_selected_image(self, image: InvoiceImage) -> None:
-        try:
-            data = self.image_service.view_bytes(image)
-        except Exception as error:
-            self.image_viewer.clear()
-            self.statusBar().showMessage(f"Không thể đọc ảnh: {error}", 5000)
+        cache_key = (image.id, image.edit_version)
+        cached = self._image_preview_cache.get(cache_key)
+        if cached is not None:
+            self.image_viewer.set_image_data(
+                cached,
+                image.original_name,
+                ocr_status=image.ocr_status,
+                ocr_confidence=image.ocr_confidence,
+            )
+            self._sync_ocr_image_edit_lock()
             return
-        self.image_viewer.set_image_data(
-            data,
-            image.original_name,
-            ocr_status=image.ocr_status,
-            ocr_confidence=image.ocr_confidence,
+
+        # Hiển thị thumbnail nhỏ ngay lập tức; bản xem rõ được dựng ở luồng nền.
+        try:
+            thumbnail_data = self.image_service.thumbnail_path(image).read_bytes()
+            self.image_viewer.set_image_data(
+                thumbnail_data,
+                image.original_name,
+                ocr_status=image.ocr_status,
+                ocr_confidence=image.ocr_confidence,
+            )
+            self._sync_ocr_image_edit_lock()
+        except OSError:
+            self.image_viewer.clear()
+
+        self._image_display_generation += 1
+        generation = self._image_display_generation
+
+        def succeeded(value: object) -> None:
+            if generation != self._image_display_generation or not isinstance(value, bytes):
+                return
+            if self._selected_image is None or self._selected_image.id != image.id:
+                return
+            current = self.repository.get_image(image.id)
+            if current is None or current.edit_version != image.edit_version:
+                return
+            self._image_preview_cache[cache_key] = value
+            self.image_viewer.set_image_data(
+                value,
+                current.original_name,
+                ocr_status=current.ocr_status,
+                ocr_confidence=current.ocr_confidence,
+            )
+            self._sync_ocr_image_edit_lock()
+
+        def failed(message: str) -> None:
+            if generation != self._image_display_generation:
+                return
+            self.statusBar().showMessage(f"Không thể đọc ảnh: {message}", 5000)
+
+        self._start_background(
+            lambda: self.image_service.view_bytes(image), succeeded, failed
         )
-        self._sync_ocr_image_edit_lock()
 
     def _begin_image_edit(self) -> None:
         if self._ocr_blocks_selected_image_edit():
@@ -937,7 +1178,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         return (
             self._ocr_pending
             and self._selected_image is not None
-            and self._selected_image.id == self._ocr_image_id
+            and (
+                self._selected_image.id == self._ocr_image_id
+                or self._selected_image.ocr_status == "processing"
+            )
         )
 
     def _sync_ocr_image_edit_lock(self) -> None:
@@ -1043,6 +1287,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._image_save_pending = False
         self._editing_image = None
         self._selected_image = image
+        self._image_preview_cache = {
+            key: value
+            for key, value in self._image_preview_cache.items()
+            if key[0] != image.id
+        }
         self.image_viewer.set_edit_mode(False)
         self._set_image_edit_locked(False)
         self._show_selected_image(image)
@@ -1053,6 +1302,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.image_list.setEnabled(not locked)
         self.add_image_button.setEnabled(not locked)
         self.remove_image_button.setEnabled(not locked)
+        self.sort_images_button.setEnabled(not locked)
+        self.image_date_input.setEnabled(not locked and self._selected_image is not None)
+        self.image_note_input.setEnabled(not locked and self._selected_image is not None)
         self.new_action.setEnabled(not locked)
         self.open_action.setEnabled(not locked)
         self.add_image_action.setEnabled(not locked)
@@ -1096,19 +1348,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         return None
 
     def _export_current(self) -> None:
-        invoice = self.current_invoice
-        if invoice is None:
-            QMessageBox.information(self, "Chưa có hồ sơ", "Hãy tạo hoặc mở hồ sơ trước khi xuất.")
+        if self.current_invoice is None:
+            QMessageBox.information(
+                self, "Chưa có hồ sơ", "Hãy tạo hoặc mở hồ sơ trước khi xuất."
+            )
             return
         if self.dirty and not self._save_current():
-            return
-        images = self.repository.list_images(invoice.id)
-        all_items: list[InvoiceItem] = []
-        for image in images:
-            items = self.repository.list_items(invoice.id, image_id=image.id)
-            all_items.extend(items)
-        if not all_items:
-            QMessageBox.information(self, "Bảng trống", "Hãy nhập dữ liệu vào bảng trước khi xuất.")
             return
         template = self._get_template_path()
         if template is None:
@@ -1118,43 +1363,122 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 "Không tìm thấy file template Excel. Đặt file 'template xuất kho.xls' trong thư mục data/.",
             )
             return
-        meta = self.invoice_info.get_metadata()
-        metadata = InvoiceExportMetadata(
-            company_name=meta.get("company_name", ""),
-            company_address=meta.get("address", ""),
-            tax_id=meta.get("tax_code", ""),
-            created_date=meta.get("created_date", ""),
+        invoices = self.repository.list_all()
+        dialog = ExportSelectionDialog(
+            invoices,
+            current_invoice_id=self.current_invoice.id,
+            parent=self,
         )
-        rows: list[InvoiceExportRow] = []
-        for item in all_items:
-            rows.append(
-                InvoiceExportRow(
-                    document_date=meta.get("created_date", ""),
-                    product_name=item.description,
-                    unit=item.unit,
-                    quantity=float(item.actual_quantity or item.requested_quantity or 0),
-                    unit_price=float(item.unit_price or 0),
-                    amount=float(item.amount or 0),
-                    note=item.notes,
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected_ids = dialog.selected_invoice_ids()
+        output_dir_value = QFileDialog.getExistingDirectory(
+            self, "Chọn thư mục lưu các file Excel", str(self.data_dir)
+        )
+        if not output_dir_value:
+            return
+        output_dir = Path(output_dir_value)
+        jobs: list[tuple[Invoice, Path, list[InvoiceExportRow], InvoiceExportMetadata]] = []
+        invalid: list[str] = []
+        for invoice_id in selected_ids:
+            invoice = self.repository.get(invoice_id)
+            if invoice is None:
+                continue
+            if not invoice.document_number.strip():
+                invalid.append("Một hồ sơ chưa có Tên hồ sơ")
+                continue
+            missing = [
+                label
+                for label, value in (
+                    ("Tên đơn vị", invoice.seller),
+                    ("Địa chỉ", invoice.address),
+                    ("Mã số thuế", invoice.tax_code),
+                )
+                if not value.strip()
+            ]
+            if missing:
+                invalid.append(
+                    f"{invoice.document_number}: thiếu {', '.join(missing)}"
+                )
+                continue
+            rows = self._export_rows_for_invoice(invoice)
+            if not rows:
+                invalid.append(f"{invoice.document_number}: bảng sản phẩm trống")
+                continue
+            safe_name = re.sub(r'[<>:"/\\|?*]+', "_", invoice.document_number).strip(" .")
+            output_path = next_available_export_path(
+                output_dir / f"{safe_name or 'ho_so'}.xlsx"
+            )
+            jobs.append(
+                (
+                    invoice,
+                    output_path,
+                    rows,
+                    InvoiceExportMetadata(
+                        company_name=invoice.seller,
+                        company_address=invoice.address,
+                        tax_id=invoice.tax_code,
+                        created_date=invoice.document_date,
+                    ),
                 )
             )
-        suggested = next_available_export_path(
-            self.data_dir / f"{invoice.document_number or 'hoa_don'}.xlsx"
-        )
-        output_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Xuất Excel",
-            str(suggested),
-            "Excel files (*.xlsx *.xls);;All files (*.*)",
-        )
-        if not output_path:
+        if invalid:
+            QMessageBox.warning(
+                self,
+                "Một số hồ sơ chưa thể xuất",
+                "\n".join(dict.fromkeys(invalid)),
+            )
+        if not jobs:
             return
-        try:
+        self.export_action.setEnabled(False)
+        self.statusBar().showMessage(f"Đang xuất {len(jobs)} hồ sơ…")
+
+        def work() -> object:
             service = InvoiceExcelExportService()
-            service.export(template, output_path, rows, metadata)
-            self.statusBar().showMessage(f"Đã xuất tệp: {output_path}", 5000)
-        except Exception as error:
-            QMessageBox.critical(self, "Lỗi xuất Excel", str(error))
+            exported: list[Path] = []
+            errors: list[str] = []
+            for invoice, output_path, rows, metadata in jobs:
+                try:
+                    exported.append(service.export(template, output_path, rows, metadata))
+                except Exception as error:
+                    errors.append(f"{invoice.document_number}: {error}")
+            return exported, errors
+
+        def succeeded(value: object) -> None:
+            self.export_action.setEnabled(True)
+            exported, errors = value  # type: ignore[misc]
+            if errors:
+                QMessageBox.warning(self, "Một số file xuất lỗi", "\n".join(errors))
+            if exported:
+                self.statusBar().showMessage(
+                    f"Đã xuất {len(exported)} file mới vào {output_dir}", 7000
+                )
+
+        def failed(message: str) -> None:
+            self.export_action.setEnabled(True)
+            QMessageBox.critical(self, "Lỗi xuất Excel", message)
+
+        self._start_background(work, succeeded, failed)
+
+    def _export_rows_for_invoice(self, invoice: Invoice) -> list[InvoiceExportRow]:
+        rows: list[InvoiceExportRow] = []
+        for image in self.repository.list_images(invoice.id):
+            items = self.repository.list_items(invoice.id, image_id=image.id)
+            for index, item in enumerate(items):
+                rows.append(
+                    InvoiceExportRow(
+                        document_date=image.document_date if index == 0 else "",
+                        product_name=item.description,
+                        unit=item.unit,
+                        quantity=parse_decimal(
+                            item.actual_quantity or item.requested_quantity
+                        ),
+                        unit_price=parse_decimal(item.unit_price),
+                        amount=parse_decimal(item.amount),
+                        note=image.note_text if index == 0 else "",
+                    )
+                )
+        return rows
 
     def _open_history(self) -> None:
         dialog = HistoryDialog(self.repository, self)
@@ -1164,26 +1488,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if invoice_id is not None and self._can_leave_current():
             self._load_invoice(invoice_id)
 
-    def _open_batch_ocr(self) -> None:
-        if self.current_invoice is not None and self.dirty and not self._save_current():
-            return
-        dialog = BatchOcrDialog(
-            repository=self.repository,
-            product_repository=self.product_repository,
-            business_engine=InvoiceBusinessEngine(),
-            product_matcher=ProductMatcher(self.product_repository),
-            excel_service=InvoiceExcelExportService(),
-            image_service=self.image_service,
-            template_path=self._get_template_path(),
-            ocr_api_client=OcrApiClient(),
-            ocr_config=self._ocr_config,
-            parent=self,
-        )
-        dialog.exec()
-
     def _request_ocr(self) -> None:
-        image = self._selected_image
-        if not isinstance(image, InvoiceImage) or self.current_invoice is None:
+        if self.current_invoice is None or self.image_list.count() == 0:
             return
         if self._editing_image is not None:
             QMessageBox.information(
@@ -1206,38 +1512,279 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if config is None:
             return
 
-        payload = self.repository.get_image_ocr_payload(image.id)
-        if (
-            payload is not None
-            and payload.source_edit_version != image.edit_version
-        ):
-            # Payload cũ/không rõ phiên bản tuyệt đối không được áp lên pixels
-            # hiện tại. update_image_edit đã xóa payload trong luồng bình
-            # thường; nhánh này bảo vệ dữ liệu nâng cấp hoặc chỉnh từ bên ngoài.
-            payload = None
-        if payload is not None and payload.original_ocr_json.strip():
-            box = QMessageBox(self)
-            box.setWindowTitle("Ảnh đã có kết quả OCR")
-            box.setText(
-                f"Ảnh “{image.original_name}” đã có kết quả OCR được lưu.\n"
-                "Bạn muốn dùng lại kết quả đó hay gửi ảnh nhận dạng lại?"
+        protected_image_ids: set[str] = set()
+        active_image = self.repository.get_image(self._active_image_id)
+        active_payload = (
+            self.repository.get_image_ocr_payload(active_image.id)
+            if active_image is not None
+            else None
+        )
+        active_needs_ocr = (
+            active_image is not None
+            and (
+                active_payload is None
+                or active_payload.source_edit_version != active_image.edit_version
+                or not active_payload.original_ocr_json.strip()
             )
-            use_saved_button = box.addButton(
-                "Dùng kết quả đã lưu", QMessageBox.ButtonRole.AcceptRole
+        )
+        if active_needs_ocr and self.editor.has_replaceable_content():
+            answer = QMessageBox.question(
+                self,
+                "Bảng ảnh hiện tại đang có dữ liệu",
+                "Kết quả OCR mới có thể thay bảng của ảnh hiện tại.\n"
+                "Bạn có muốn thay bảng sau khi OCR xong không?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
-            rerun_button = box.addButton(
-                "Chạy lại API", QMessageBox.ButtonRole.DestructiveRole
+            if answer != QMessageBox.StandardButton.Yes:
+                protected_image_ids.add(active_image.id)
+        self._persist_active_image_items()
+        pending: list[_BatchOcrInput] = []
+        restored = 0
+        for image in self.repository.list_images(self.current_invoice.id):
+            payload = self.repository.get_image_ocr_payload(image.id)
+            valid_payload = (
+                payload is not None
+                and payload.source_edit_version == image.edit_version
+                and bool(payload.original_ocr_json.strip())
             )
-            box.addButton("Hủy", QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(use_saved_button)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked is use_saved_button:
-                self._apply_saved_ocr_payload(image, payload)
-                return
-            if clicked is not rerun_button:
-                return
-        self._run_ocr(image, config)
+            if valid_payload:
+                if self.repository.list_items(image.invoice_id, image_id=image.id):
+                    continue
+                else:
+                    try:
+                        saved = normalize_ocr_payload(json.loads(payload.original_ocr_json))
+                    except (ValueError, TypeError, json.JSONDecodeError):
+                        saved = None
+                    if saved is not None and saved.rows:
+                        self._persist_ocr_table_result(image, saved)
+                        restored += 1
+                        continue
+            input_path = self.image_service.ocr_input_path(image)
+            try:
+                image_bytes = input_path.read_bytes()
+            except OSError as error:
+                self._update_image_ocr_state(
+                    image.id,
+                    "error",
+                    message=f"Không thể đọc ảnh: {error}"[:OCR_MESSAGE_LIMIT],
+                )
+                continue
+            pending.append(
+                _BatchOcrInput(
+                    image=image,
+                    image_bytes=image_bytes,
+                    input_name=input_path.name,
+                    mime_type=mime_type_for_path(input_path),
+                )
+            )
+        if not pending:
+            if self._selected_image is not None:
+                self._reload_selected_image_items()
+            if restored:
+                self._mark_dirty()
+            self.statusBar().showMessage(
+                "Tất cả ảnh đã được OCR; kết quả đã lưu được giữ nguyên"
+                + (f" • đã khôi phục {restored} ảnh" if restored else ""),
+                6000,
+            )
+            return
+        self._run_ocr_batch(pending, config, protected_image_ids)
+
+    def _run_ocr_batch(
+        self,
+        pending: list[_BatchOcrInput],
+        config: OcrRunConfig,
+        protected_image_ids: set[str] | None = None,
+    ) -> None:
+        protected = set(protected_image_ids or ())
+        for entry in pending:
+            self._update_image_ocr_state(entry.image.id, "processing")
+        self._set_ocr_running(True)
+        self.statusBar().showMessage(f"Đang OCR tuần tự {len(pending)} ảnh…")
+        profile = config.profile
+        api_key = config.api_key
+
+        def work() -> object:
+            outcomes: list[_BatchOcrOutcome] = []
+            client = OcrApiClient()
+            for entry in pending:
+                try:
+                    result = client.run(
+                        profile,
+                        entry.image_bytes,
+                        api_key=api_key,
+                        filename=entry.input_name,
+                        mime_type=entry.mime_type,
+                        prompt=profile.prompt_text,
+                    )
+                    outcomes.append(_BatchOcrOutcome(entry.image, result=result))
+                except Exception as error:
+                    outcomes.append(_BatchOcrOutcome(entry.image, error=str(error)))
+            return outcomes
+
+        def succeeded(value: object) -> None:
+            self._set_ocr_running(False)
+            outcomes = value if isinstance(value, list) else []
+            completed = failed_count = skipped_deleted = recognized_rows = 0
+            completed_invoice_ids: set[str] = set()
+            for outcome in outcomes:
+                if not isinstance(outcome, _BatchOcrOutcome):
+                    continue
+                current_image = self.repository.get_image(outcome.image.id)
+                if current_image is None:
+                    skipped_deleted += 1
+                    continue
+                if current_image.edit_version != outcome.image.edit_version:
+                    self._update_image_ocr_state(
+                        current_image.id,
+                        "pending",
+                        message="Ảnh đã thay đổi trong lúc OCR; hãy nhận dạng lại.",
+                    )
+                    continue
+                if outcome.result is None:
+                    failed_count += 1
+                    self._update_image_ocr_state(
+                        current_image.id,
+                        "error",
+                        message=(outcome.error.strip() or "Lỗi OCR không xác định")[:OCR_MESSAGE_LIMIT],
+                    )
+                    continue
+                result = outcome.result
+                self.repository.save_image_ocr_payload(
+                    current_image.id,
+                    original_json=result.canonical.to_json(),
+                    raw_response=result.exchange.raw_response,
+                    source_edit_version=current_image.edit_version,
+                )
+                if result.canonical.status == "error" or not result.canonical.rows:
+                    failed_count += 1
+                    message = "; ".join(result.canonical.warnings) or "OCR không có dòng dữ liệu."
+                    self._update_image_ocr_state(
+                        current_image.id, "error", message=message[:OCR_MESSAGE_LIMIT]
+                    )
+                    continue
+                if current_image.id in protected:
+                    self._update_image_ocr_state(
+                        current_image.id,
+                        "review",
+                        confidence=_mean_ocr_confidence(result.canonical.rows),
+                        message="Kết quả OCR đã lưu; bảng nhập tay được giữ nguyên.",
+                    )
+                else:
+                    self._persist_ocr_table_result(current_image, result.canonical)
+                completed += 1
+                completed_invoice_ids.add(current_image.invoice_id)
+                recognized_rows += len(result.canonical.rows)
+            if (
+                self._selected_image is None
+                or self._selected_image.id not in protected
+            ):
+                self._reload_selected_image_items()
+            if (
+                completed
+                and self.current_invoice is not None
+                and self.current_invoice.id in completed_invoice_ids
+            ):
+                self._mark_dirty()
+            self._schedule_review_refresh()
+            if failed_count:
+                QMessageBox.warning(
+                    self,
+                    "Một số ảnh OCR chưa thành công",
+                    f"{failed_count}/{len(pending)} ảnh gặp lỗi. "
+                    "Chi tiết đã được lưu tại từng ảnh để bạn kiểm tra và chạy lại.",
+                )
+            if skipped_deleted:
+                status_message = (
+                    f"Đã bỏ qua kết quả OCR của {skipped_deleted} ảnh đã bị xóa"
+                )
+            else:
+                status_message = (
+                    f"Đã OCR và lưu {completed}/{len(pending)} ảnh"
+                    f" • {recognized_rows} dòng"
+                )
+                if failed_count:
+                    status_message += f" • {failed_count} ảnh lỗi"
+                if (
+                    self.current_invoice is None
+                    or any(
+                        invoice_id != self.current_invoice.id
+                        for invoice_id in completed_invoice_ids
+                    )
+                ):
+                    status_message += " • mở lại hồ sơ để xem kết quả"
+            self.statusBar().showMessage(status_message, 7000)
+
+        def failed(message: str) -> None:
+            self._set_ocr_running(False)
+            for entry in pending:
+                current = self.repository.get_image(entry.image.id)
+                if current is not None and current.ocr_status == "processing":
+                    self._update_image_ocr_state(
+                        current.id, "error", message=message[:OCR_MESSAGE_LIMIT]
+                    )
+            QMessageBox.warning(self, "Không thể nhận dạng OCR", message)
+
+        self._start_background(work, succeeded, failed)
+
+    def _persist_ocr_table_result(
+        self, image: InvoiceImage, result: OcrTableResult
+    ) -> list[InvoiceItem]:
+        prepared, _matched_count = self._matched_ocr_rows(result)
+        items: list[InvoiceItem] = []
+        for line_number, values in enumerate(prepared, start=1):
+            quantity_text = str(
+                values.get("actual_quantity") or values.get("requested_quantity") or ""
+            ).strip()
+            price_text = str(values.get("unit_price") or "").strip()
+            amount_text = str(values.get("amount") or "").strip()
+            quantity = parse_decimal(quantity_text)
+            price = parse_decimal(price_text)
+            if quantity is not None and price is not None:
+                amount_text = format(quantity * price, "f")
+                if "." in amount_text:
+                    amount_text = amount_text.rstrip("0").rstrip(".")
+            items.append(
+                InvoiceItem(
+                    id="",
+                    invoice_id=image.invoice_id,
+                    image_id=image.id,
+                    line_number=line_number,
+                    description=str(values.get("description") or "").strip(),
+                    product_code=str(values.get("product_code") or "").strip(),
+                    unit=str(values.get("unit") or "").strip(),
+                    requested_quantity=str(values.get("requested_quantity") or "").strip(),
+                    actual_quantity=str(values.get("actual_quantity") or "").strip(),
+                    unit_price=price_text,
+                    amount=amount_text,
+                    notes="",
+                    product_id=str(values.get("product_id") or "") or None,
+                    ocr_source_text=str(values.get("ocr_source_text") or "").strip(),
+                )
+            )
+        saved = self.repository.replace_items(image.invoice_id, items, image_id=image.id)
+        self._ocr_applied_images.add(image.id)
+        self._update_image_ocr_state(
+            image.id,
+            "review",
+            confidence=_mean_ocr_confidence(result.rows),
+            message="",
+        )
+        return saved
+
+    def _reload_selected_image_items(self) -> None:
+        if self.current_invoice is None or self._selected_image is None:
+            return
+        self._active_image_id = self._selected_image.id
+        self.editor.set_invoice_items(
+            self.current_invoice.id,
+            self.repository.list_items(
+                self.current_invoice.id, image_id=self._selected_image.id
+            ),
+            image_id=self._selected_image.id,
+        )
+        self._persisted_table_revision = self.editor.model.revision
 
     def _run_ocr(self, image: InvoiceImage, config: OcrRunConfig) -> None:
         """Gửi ảnh lên API OCR ở luồng nền; capture image/invoice tại thời điểm bấm."""
@@ -1368,7 +1915,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         for row, match in zip(result.rows, matches, strict=True):
             values = row.to_dict()
             values["ocr_source_text"] = row.description
-            if match.status == MATCH_OK and match.product is not None:
+            if (
+                match.product is not None
+                and match.status in {MATCH_OK, MATCH_WARNING}
+                and match.score >= AUTO_MATCH_REVIEW_THRESHOLD
+            ):
                 product = match.product
                 values.update(
                     {
@@ -1507,6 +2058,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         deleted = self.repository.delete_image(image.id)
         if deleted:
             self.image_service.delete_image_file(deleted)
+            self._image_preview_cache = {
+                key: value
+                for key, value in self._image_preview_cache.items()
+                if key[0] != deleted.id
+            }
+            self._thumbnail_icon_cache = {
+                key: value
+                for key, value in self._thumbnail_icon_cache.items()
+                if key[0] != deleted.id
+            }
         self._refresh_images()
         if self.current_invoice:
             self._refresh_invoice_list(self.current_invoice.id)
@@ -1599,12 +2160,15 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
     def _clear_workspace(self) -> None:
         self._preview_generation += 1
+        self._image_display_generation += 1
         self._image_save_pending = False
         self._image_import_pending = False
         self._editing_image = None
         self._selected_image = None
         self._set_image_edit_locked(False)
         self.current_invoice = None
+        self._active_image_id = ""
+        self._persisted_table_revision = -1
         self._ocr_applied_images.clear()
         self.dirty = False
         self.invoice_info.set_invoice(None)
@@ -1613,6 +2177,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._clear_review_results()
         self.image_list.clear()
         self.image_viewer.clear()
+        self._load_image_metadata(None)
         self._update_window_title()
 
     def _update_window_title(self) -> None:
@@ -1687,6 +2252,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 "pending",
                 message="Nhận dạng OCR bị hủy do đóng ứng dụng; hãy chạy lại.",
             )
+        elif self.current_invoice is not None:
+            for image in self.repository.list_images(self.current_invoice.id):
+                if image.ocr_status == "processing":
+                    self.repository.update_image_ocr_status(
+                        image.id,
+                        "pending",
+                        message="Nhận dạng OCR bị hủy do đóng ứng dụng; hãy chạy lại.",
+                    )
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if (
