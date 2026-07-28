@@ -106,21 +106,25 @@ try:
                     self.progress.emit(done, total, image.original_name)
                     continue
 
-ocr_rows = result.canonical.rows
-for ocr_row in ocr_rows:
-    match = self._product_matcher.match_rows([ocr_row])[0]
-    audit = self._business_engine.process_item(ocr_row, match)
-    invoice_rows.append(
-        InvoiceExportRow(
-            document_date=result.canonical.document_date or "",
-            product_name=audit.display_name or ocr_row.description,
-            unit=audit.unit or ocr_row.unit or "",
-            quantity=audit.quantity,
-            unit_price=audit.applied_price,
-            amount=audit.invoice_amount,
-            note=audit.warning_msg or "",
-        )
-    )
+                ocr_rows = result.canonical.rows
+                for ocr_row in ocr_rows:
+                    match = self._product_matcher.match_rows([ocr_row])[0]
+                    audit = self._business_engine.process_item(ocr_row, match)
+                    from decimal import Decimal
+                    qty = float(audit.quantity) if audit.quantity is not None else 0.0
+                    price = float(audit.applied_price) if audit.applied_price is not None else 0.0
+                    amt = float(audit.invoice_amount) if audit.invoice_amount is not None else 0.0
+                    invoice_rows.append(
+                        InvoiceExportRow(
+                            document_date=result.canonical.document_date or "",
+                            product_name=audit.display_name or ocr_row.description,
+                            unit=audit.unit or ocr_row.unit or "",
+                            quantity=qty,
+                            unit_price=price,
+                            amount=amt,
+                            note=audit.warning_msg or "",
+                        )
+                    )
                 done += 1
                 self.progress.emit(done, total, image.original_name)
             if invoice_rows:
