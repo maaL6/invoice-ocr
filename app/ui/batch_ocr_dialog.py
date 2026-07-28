@@ -89,17 +89,15 @@ class _BatchWorker(QObject):
                     self.progress.emit(done, total, image.original_name)
                     continue
 
-try:
-    from app.ocr.models import mime_type_for_path
-
-    result: OcrRunResult = self._ocr_client.run(
-        self._ocr_config.profile,
-        image_bytes,
-        api_key=self._ocr_config.api_key,
-        filename=input_path.name,
-        mime_type=mime_type_for_path(input_path),
-        prompt=self._ocr_config.profile.prompt_text,
-    )
+                try:
+                    result: OcrRunResult = self._ocr_client.run(
+                        self._ocr_config.profile,
+                        image_bytes,
+                        api_key=self._ocr_config.api_key,
+                        filename=input_path.name,
+                        mime_type="image/jpeg",
+                        prompt=self._ocr_config.profile.prompt_text,
+                    )
                 except Exception as exc:
                     errors.append(f"OCR {image.original_name}: {exc}")
                     done += 1
