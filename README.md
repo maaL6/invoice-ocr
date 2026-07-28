@@ -40,6 +40,82 @@ chuẩn hóa về schema `invoice-table/1.0` với các trường:
 `actual_quantity`, `unit_price` và `amount`. API key chỉ được giữ trong phiên
 hiện tại và không được lưu cùng profile.
 
+### Giai đoạn 2 — khớp và làm sạch sản phẩm
+
+Sau khi OCR trả dữ liệu, tab **Khớp sản phẩm** tự chạy engine ba lớp:
+
+- Chuẩn hóa tiếng Việt và ưu tiên alias đã được người dùng xác nhận.
+- RapidFuzz khớp tên với danh mục đang giữ trong cache RAM.
+- Tên và quy cách được chấm riêng để chọn đúng biến thể; quy cách có trọng số cao hơn
+  đơn giá và các thông số xung đột như `0,5`/`0,7` hoặc `100`/`200` bị hạ điểm mạnh.
+
+Điểm từ 80 trở lên được đánh dấu **OK**, từ 50 đến dưới 80 là **CẢNH BÁO**,
+và dưới 50 là **CHƯA KHỚP**. Nhấp đúp một dòng để chọn sản phẩm chuẩn; alias OCR
+sẽ được lưu vào SQLite và lần gặp sau khớp chính xác 100%. Nút **Nhập bảng giá…**
+nhận file `.xlsx`/`.xlsm`; nút **Sao chép JSON đã làm sạch** xuất schema
+`invoice-table-matched/2.0` mà không làm mất dữ liệu OCR gốc.
+
+### Sửa OCR thủ công và Giai đoạn 3 — đối soát nghiệp vụ
+
+Tab **1. OCR có thể sửa** cho phép nhấp đúp vào bất kỳ ô nào để sửa dữ liệu VLM
+(ví dụ mã `027` thành `024`). Khi kết thúc sửa bằng Enter/Tab, hệ thống tự chạy lại
+khớp sản phẩm và đối soát; ô đã sửa có nền xanh dương nhạt. Có thể dùng nút
+**Hoàn tác sửa OCR** để quay lại phản hồi ban đầu. JSON đầu ra giữ danh sách
+`manual_corrections` để truy vết giá trị gốc và giá trị đã sửa.
+
+Tab **3. Đối soát** áp giá theo thứ tự: giá biến thể, giá danh mục, rồi giá OCR
+cho sản phẩm chưa có. Mỗi dòng được kiểm tra số lượng × đơn giá và phân loại:
+`OK`, `WARNING_MATCH`, `WARNING_PRICE`, `WARNING_MATH`, `WARNING_DATA` hoặc
+`UNKNOWN`. Màu nền và tooltip cho biết nguyên nhân; JSON Phase 3 dùng schema
+`invoice-audit/3.0`.
+
+### Tổng hợp nhiều ảnh và xuất bảng chốt Excel
+
+- Có thể thêm nhiều ảnh cùng lúc rồi bấm **OCR tất cả ảnh chưa xử lý**. Ứng dụng
+  chạy tuần tự toàn bộ ảnh, lưu riêng kết quả từng ảnh và giữ nguyên các ảnh đã sửa.
+- VLM chỉ đọc bảng sản phẩm để xử lý nhanh hơn; không OCR ngày hay phần thông tin
+  đầu phiếu. **Ngày** và **Ghi chú** được nhập tay nhưng đều không bắt buộc; nếu có
+  ngày thì dòng đầu của hóa đơn được ghi vào cột STT.
+- Có thể chuyển tự do giữa các ảnh. Sau khi lưu một hóa đơn, ứng dụng tự chuyển tới
+  ảnh chưa duyệt tiếp theo. Trong bảng OCR có nút xóa dòng và STT được đánh lại.
+- Có thể đưa ảnh lên/xuống hoặc sắp xếp tự nhiên theo tên file; thứ tự này được lưu
+  và cũng là thứ tự hóa đơn khi xuất Excel.
+- Ảnh có dấu `●` đã OCR; dấu `✓` đã được lưu vào phiên tổng hợp.
+- Nút **Xuất file Excel…** luôn tạo một bản `.xlsx` mới từ template
+  `data/template xuất kho.xls` và không ghi đè template. Dòng sản phẩm
+  mới được chèn ngay trước khối Tổng/VAT, cột G nhận ghi chú ở dòng đầu mỗi hóa đơn,
+  và ba công thức Tổng/VAT được cập nhật trước khi lưu file.
+- Nếu toàn bộ lô không nhập ngày, cột STT của các dòng xuất mới tự đánh số từ 1 đến hết.
+- Khung **Thông tin chung của file Excel** tách riêng tên doanh nghiệp, địa chỉ, MST và ngày tạo file
+  khỏi ngày hóa đơn/ghi chú của từng ảnh. Các giá trị chung chỉ cần nhập một lần cho cả phiên.
+  Ngày tạo file mặc định là hôm nay, vẫn sửa được, và được ghi vào ô gộp E18:F18 theo dạng
+  `Ngày 26 tháng 7 năm 2026`.
+- Tên doanh nghiệp, địa chỉ, MST và ngày tạo file là bắt buộc. Tên doanh nghiệp tự chuyển IN HOA;
+  MST chỉ được điền vào ô C17 và cả ba dòng 15–17 được in đậm.
+  Nút **Lưu tất cả & xuất bản mới** gom mọi ảnh đã OCR và tạo file kế tiếp như `(... 2).xlsx`,
+  không ghi đè nên vẫn xuất được khi bản trước đang mở trong Excel.
+- Khi xuất hàng loạt, bước khớp/đối soát chạy ở nền để giao diện không bị đứng. Mỗi hóa đơn chỉ
+  được khớp một lần cho lần xuất đó và trạng thái các ảnh được ghi SQLite trong một transaction.
+
+## OCR trong ứng dụng chính
+
+OCR API Lab ở trên chỉ là ứng dụng thử nghiệm độc lập. Ứng dụng chính không mở
+cửa sổ Lab, không dùng session của Lab và không phụ thuộc vào database của Lab.
+
+Trong ứng dụng chính, người dùng cấu hình một API đang hoạt động tại menu
+**Cài đặt → Cấu hình OCR…**. Endpoint, provider, model và timeout được lưu trong
+dữ liệu ứng dụng; API key được giữ trong Windows Credential Manager. Prompt và
+schema đầu ra do ứng dụng quản lý nội bộ.
+
+Sau khi cấu hình, người dùng chỉ cần chọn ảnh và bấm **Nhận dạng OCR**. Ứng dụng
+tự chạy chuỗi: gửi phiên bản ảnh hiện tại → chuẩn hóa kết quả → khớp danh mục
+sản phẩm → tự điền kết quả từ 50 điểm trở lên → đối soát dữ liệu. Kết quả từ 50
+đến dưới 90 vẫn được điền nhưng giữ nền vàng và tooltip yêu cầu kiểm tra lại; từ
+90 trở lên được xem là khớp chắc chắn. Toàn bộ bước khớp và đối soát chạy nền,
+không có màn hình hay tab trung gian. Khi người dùng sửa tên/mã/đơn vị của một
+dòng OCR và sản phẩm được xác định lại, mô tả OCR nguyên bản được học thành alias
+lúc lưu hồ sơ.
+
 ## Chức năng đã có
 
 - Tạo, mở, sửa, lưu và xóa hồ sơ.
@@ -55,7 +131,11 @@ hiện tại và không được lưu cùng profile.
 - Có thể so sánh ảnh gốc, hủy bản xem trước, lưu thành bản xử lý riêng hoặc khôi phục về ảnh gốc.
 - Tạo xem trước, phát hiện vùng giấy và lưu ảnh chạy nền để không làm đứng giao diện.
 - Khi đã lưu chỉnh sửa, đường dẫn đầu vào OCR tự dùng bản xử lý; nếu khôi phục thì quay lại file gốc.
-- Mỗi ảnh có trạng thái OCR; giao diện có nút yêu cầu nhận dạng để tích hợp bộ xử lý sau.
+- Mỗi ảnh có trạng thái OCR; nút nhận dạng gọi API và tự khớp kết quả với danh mục sản phẩm.
+- Khớp sản phẩm và đối soát chạy tự động ở nền; kết quả chắc chắn được điền thẳng,
+  còn lỗi hoặc dữ liệu thiếu được đánh dấu ngay trên dòng tương ứng.
+- Chỉnh lại thông tin sản phẩm trên dòng OCR rồi lưu sẽ cập nhật alias để lần sau
+  hệ thống tự nhận đúng cách viết đó; chỉnh số lượng hoặc đơn giá không làm học alias.
 - Nhập thông tin chung của hóa đơn trong khối có thể thu gọn phía trên bảng.
 - Ẩn/hiện thanh bên bằng nút trên giao diện hoặc `Ctrl+B` để tăng không gian nhập liệu.
 - Bảng nhập trực tiếp theo mẫu: tên/quy cách, mã số, đơn vị tính, số lượng yêu cầu,

@@ -257,6 +257,88 @@ QSplitter::handle {
     width: 5px;
 }
 
+QTabWidget::pane {
+    border: 1px solid #aebbc8;
+    background: #ffffff;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background: #dce4ec;
+    color: #203244;
+    border: 1px solid #aebbc8;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    min-width: 128px;
+    padding: 9px 14px;
+    margin-right: 3px;
+    font-weight: 600;
+}
+
+QTabBar::tab:hover:!selected {
+    background: #edf3f8;
+    color: #0f4f7d;
+}
+
+QTabBar::tab:selected {
+    background: #1769aa;
+    color: #ffffff;
+    border-color: #125b96;
+}
+
+QFrame#documentWorkflow {
+    background: #f7f9fb;
+    border: 1px solid #d1dbe4;
+    border-radius: 7px;
+}
+
+QGroupBox#commonExportGroup, QGroupBox#imageMetadataGroup {
+    background: #ffffff;
+    border: 1px solid #cbd8e3;
+    border-radius: 7px;
+    margin-top: 10px;
+    padding-top: 7px;
+    color: #173b57;
+}
+
+QGroupBox#commonExportGroup {
+    border-left: 4px solid #1769aa;
+}
+
+QGroupBox#imageMetadataGroup {
+    border-left: 4px solid #6f7f8e;
+}
+
+QGroupBox#commonExportGroup::title, QGroupBox#imageMetadataGroup::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 5px;
+    background: #f7f9fb;
+    font-weight: 700;
+}
+
+QLabel#metadataStatus {
+    color: #405166;
+    padding: 5px 7px;
+    border-radius: 5px;
+}
+
+QLabel#metadataStatus[state="warning"] {
+    background: #fff1cc;
+    color: #6b4f00;
+}
+
+QLabel#metadataStatus[state="ready"] {
+    background: #e4eef8;
+    color: #174d75;
+}
+
+QLabel#metadataStatus[state="success"] {
+    background: #dff3e6;
+    color: #17643a;
+}
+
 QTableView {
     background: #ffffff;
     border: 1px solid #cfd8e2;

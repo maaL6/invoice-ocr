@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -108,6 +108,10 @@ class ProductImportPreviewDialog(QDialog):
 
 
 class ProductCatalogDialog(QDialog):
+    # Phát sau khi nhập Excel thành công: cửa sổ mở dialog phải nạp lại
+    # cache ProductMatcher (danh mục trong RAM đã lỗi thời).
+    catalog_changed = Signal()
+
     def __init__(
         self,
         repository: ProductRepository,
@@ -245,6 +249,7 @@ class ProductCatalogDialog(QDialog):
             QMessageBox.critical(self, "Không thể nhập danh mục", str(error))
             return
         self.refresh()
+        self.catalog_changed.emit()
         QMessageBox.information(
             self,
             "Đã nhập danh mục",

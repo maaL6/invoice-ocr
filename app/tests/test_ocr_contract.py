@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.ocr_lab.models import (
+from app.ocr.models import (
+    DEFAULT_TABLE_PROMPT,
     OCR_TABLE_SCHEMA_VERSION,
     ApiProfile,
     extract_response_value,
@@ -16,11 +17,16 @@ from app.ui.invoice_table import INVOICE_COLUMNS
 
 
 class OcrContractTest(unittest.TestCase):
+    def test_default_prompt_does_not_request_document_date(self) -> None:
+        self.assertNotIn("document_date", DEFAULT_TABLE_PROMPT)
+        self.assertIn("Chỉ tập trung nhận dạng bảng sản phẩm", DEFAULT_TABLE_PROMPT)
+
     def test_contract_fields_match_the_existing_invoice_table(self) -> None:
         result = normalize_ocr_payload(
             {
                 "schema_version": OCR_TABLE_SCHEMA_VERSION,
                 "status": "success",
+                "document_date": "Ngày 26 tháng 7 năm 2026",
                 "rows": [
                     {
                         "line_number": 1,
@@ -41,6 +47,8 @@ class OcrContractTest(unittest.TestCase):
         self.assertEqual(1, len(result.rows))
         self.assertEqual("Giấy in A4", result.rows[0].description)
         self.assertEqual("85", result.rows[0].requested_quantity)
+        self.assertEqual("", result.document_date)
+        self.assertNotIn("document_date", result.to_dict())
         self.assertEqual(
             [column.key for column in INVOICE_COLUMNS if column.key != "line_number"],
             [

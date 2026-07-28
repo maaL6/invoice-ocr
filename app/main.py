@@ -33,7 +33,7 @@ def create_main_window(data_dir: Path | None = None) -> MainWindow:
     database.initialize()
     repository = InvoiceRepository(database)
     image_service = ImageService(resolved_dir, repository)
-    return MainWindow(repository, image_service)
+    return MainWindow(repository, image_service, data_dir=resolved_dir)
 
 
 def main() -> int:

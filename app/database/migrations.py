@@ -181,6 +181,98 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_invoice_images_processing_status
         ON invoice_images(processing_status, display_order);
     """,
+    """
+    CREATE TABLE IF NOT EXISTS ocr_lab_documents (
+        id TEXT PRIMARY KEY,
+        image_path TEXT NOT NULL UNIQUE,
+        image_name TEXT NOT NULL,
+        document_date TEXT NOT NULL DEFAULT '',
+        note_text TEXT NOT NULL DEFAULT '',
+        original_ocr_json TEXT NOT NULL DEFAULT '',
+        corrected_ocr_json TEXT NOT NULL DEFAULT '',
+        raw_response TEXT NOT NULL DEFAULT '',
+        added_to_batch INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        sort_index INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ocr_lab_documents_batch
+        ON ocr_lab_documents(added_to_batch, updated_at);
+
+    CREATE TABLE IF NOT EXISTS ocr_lab_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_value TEXT NOT NULL DEFAULT ''
+    );
+    """,
+    """
+    CREATE TABLE invoice_image_ocr (
+        image_id TEXT PRIMARY KEY REFERENCES invoice_images(id) ON DELETE CASCADE,
+        original_ocr_json TEXT NOT NULL DEFAULT '',
+        raw_response TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+    """,
+    """
+    ALTER TABLE invoice_image_ocr ADD COLUMN source_edit_version INTEGER;
+
+    UPDATE invoice_image_ocr
+    SET source_edit_version = (
+        SELECT CASE
+            WHEN invoice_image_ocr.updated_at >= invoice_images.updated_at
+                THEN invoice_images.edit_version
+            ELSE NULL
+        END
+        FROM invoice_images
+        WHERE invoice_images.id = invoice_image_ocr.image_id
+    );
+    """,
+    """
+    ALTER TABLE invoice_items
+        ADD COLUMN ocr_source_text TEXT NOT NULL DEFAULT '';
+    """,
+    """
+    ALTER TABLE invoice_items ADD COLUMN image_id TEXT NOT NULL DEFAULT '';
+    CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
+    """,
+    """
+    CREATE TABLE invoice_items_new (
+        id TEXT PRIMARY KEY,
+        invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        image_id TEXT NOT NULL DEFAULT '',
+        line_number INTEGER NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        product_code TEXT NOT NULL DEFAULT '',
+        unit TEXT NOT NULL DEFAULT '',
+        requested_quantity TEXT NOT NULL DEFAULT '',
+        actual_quantity TEXT NOT NULL DEFAULT '',
+        unit_price TEXT NOT NULL DEFAULT '',
+        amount TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        product_id TEXT REFERENCES products(id),
+        ocr_source_text TEXT NOT NULL DEFAULT '',
+        UNIQUE(invoice_id, image_id, line_number)
+    );
+
+    INSERT INTO invoice_items_new (
+        id, invoice_id, image_id, line_number,
+        description, product_code, unit,
+        requested_quantity, actual_quantity, unit_price, amount, notes,
+        product_id, ocr_source_text
+    )
+    SELECT
+        id, invoice_id, image_id, line_number,
+        description, product_code, unit,
+        requested_quantity, actual_quantity, unit_price, amount, notes,
+        product_id, ocr_source_text
+    FROM invoice_items;
+
+    DROP TABLE invoice_items;
+    ALTER TABLE invoice_items_new RENAME TO invoice_items;
+
+    CREATE INDEX idx_invoice_items_invoice ON invoice_items(invoice_id, line_number);
+    CREATE INDEX idx_invoice_items_product ON invoice_items(product_id);
+    CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
+    """,
 )
 
 

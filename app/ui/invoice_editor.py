@@ -4,7 +4,6 @@ from dataclasses import replace
 
 from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QDateEdit,
     QFrame,
     QGridLayout,
@@ -25,12 +24,6 @@ class InvoiceEditor(QFrame):
 
     changed = Signal()
 
-    STATUS_VALUES = {
-        "draft": "Chưa nhập",
-        "in_progress": "Đang nhập",
-        "completed": "Đã hoàn tất",
-    }
-
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("invoiceInfoPanel")
@@ -46,7 +39,7 @@ class InvoiceEditor(QFrame):
         self.toggle_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toggle_button.clicked.connect(self.toggle_collapsed)
 
-        hint = QLabel("Một mẫu hóa đơn cố định • Ctrl+S để lưu")
+        hint = QLabel("Ctrl+S để lưu")
         hint.setObjectName("mutedText")
 
         header = QHBoxLayout()
@@ -62,15 +55,11 @@ class InvoiceEditor(QFrame):
         self.document_date.setDisplayFormat("dd/MM/yyyy")
         self.document_date.setDate(QDate.currentDate())
         self.seller = QLineEdit()
-        self.receiver = QLineEdit()
+        self.seller.setPlaceholderText("Tên doanh nghiệp")
         self.address = QLineEdit()
+        self.address.setPlaceholderText("Địa chỉ")
         self.tax_code = QLineEdit()
-        self.creator = QLineEdit()
-        self.status = QComboBox()
-        for value, label in self.STATUS_VALUES.items():
-            self.status.addItem(label, value)
-        self.notes = QLineEdit()
-        self.notes.setPlaceholderText("Ghi chú thêm về hóa đơn...")
+        self.tax_code.setPlaceholderText("Mã số thuế")
 
         self.content = QWidget()
         self.content.setObjectName("invoiceInfoContent")
@@ -78,18 +67,14 @@ class InvoiceEditor(QFrame):
         form.setContentsMargins(0, 8, 0, 0)
         form.setHorizontalSpacing(8)
         form.setVerticalSpacing(4)
-        for column in range(5):
+        for column in range(4):
             form.setColumnStretch(column, 1)
 
         self._add_field(form, 0, 0, "Số hóa đơn", self.document_number, 2)
         self._add_field(form, 0, 2, "Ngày hóa đơn", self.document_date)
-        self._add_field(form, 0, 3, "Mã số thuế", self.tax_code)
-        self._add_field(form, 0, 4, "Trạng thái", self.status)
         self._add_field(form, 1, 0, "Đơn vị bán", self.seller, 2)
-        self._add_field(form, 1, 2, "Đơn vị nhận", self.receiver, 2)
-        self._add_field(form, 1, 4, "Người lập", self.creator)
+        self._add_field(form, 1, 2, "Mã số thuế", self.tax_code)
         self._add_field(form, 2, 0, "Địa chỉ", self.address, 3)
-        self._add_field(form, 2, 3, "Ghi chú", self.notes, 2)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 12)
@@ -101,21 +86,13 @@ class InvoiceEditor(QFrame):
             self.document_number,
             self.document_date,
             self.seller,
-            self.receiver,
             self.address,
             self.tax_code,
-            self.creator,
-            self.status,
-            self.notes,
         ):
             if isinstance(widget, QLineEdit):
                 widget.textChanged.connect(self._emit_changed)
-            elif isinstance(widget, QComboBox):
-                widget.currentTextChanged.connect(self._emit_changed)
             elif isinstance(widget, QDateEdit):
                 widget.dateChanged.connect(self._emit_changed)
-            else:
-                widget.textChanged.connect(self._emit_changed)
 
         self.setEnabled(False)
 
@@ -160,24 +137,15 @@ class InvoiceEditor(QFrame):
             self.document_number.clear()
             self.document_date.setDate(QDate.currentDate())
             self.seller.clear()
-            self.receiver.clear()
             self.address.clear()
             self.tax_code.clear()
-            self.creator.clear()
-            self.status.setCurrentIndex(0)
-            self.notes.clear()
         else:
             self.document_number.setText(invoice.document_number)
             date = QDate.fromString(invoice.document_date, "yyyy-MM-dd")
             self.document_date.setDate(date if date.isValid() else QDate.currentDate())
             self.seller.setText(invoice.seller)
-            self.receiver.setText(invoice.receiver)
             self.address.setText(invoice.address)
             self.tax_code.setText(invoice.tax_code)
-            self.creator.setText(invoice.creator)
-            status_index = self.status.findData(invoice.status)
-            self.status.setCurrentIndex(max(0, status_index))
-            self.notes.setText(invoice.notes)
         self._loading = False
 
     def invoice_value(self) -> Invoice:
@@ -188,13 +156,20 @@ class InvoiceEditor(QFrame):
             document_number=self.document_number.text().strip(),
             document_date=self.document_date.date().toString("yyyy-MM-dd"),
             seller=self.seller.text().strip(),
-            receiver=self.receiver.text().strip(),
             address=self.address.text().strip(),
             tax_code=self.tax_code.text().strip(),
-            creator=self.creator.text().strip(),
-            status=str(self.status.currentData()),
-            notes=self.notes.text().strip(),
+            creator="",
+            status="draft",
+            notes="",
         )
+
+    def get_metadata(self) -> dict[str, str]:
+        return {
+            "company_name": self.seller.text().strip(),
+            "address": self.address.text().strip(),
+            "tax_code": self.tax_code.text().strip(),
+            "created_date": self.document_date.date().toString("yyyy-MM-dd"),
+        }
 
     def focus_primary_field(self) -> None:
         self.document_number.setFocus()
