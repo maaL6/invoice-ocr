@@ -11,10 +11,12 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app.database.connection import Database  # noqa: E402
 from app.database.repositories import InvoiceRepository  # noqa: E402
+from app.domain.invoice import InvoiceItem  # noqa: E402
 from app.domain.product import ProductImportRow  # noqa: E402
 from app.services.image_service import ImageService  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
@@ -137,6 +139,55 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("Tất cả dòng hợp lệ", self.window.editor.review_status.text())
         self.assertEqual(selected, self.window.editor.table.currentIndex())
 
+    def test_manual_catalog_price_override_is_red_and_recalculates_amount(self) -> None:
+        self.window._create_invoice()
+        self._set_row(0, "Giấy A4", "2", "70000")
+        self._run_review_sync()
+        model = self.window.editor.model
+
+        price = model.index(0, model.column_for_key("unit_price"))
+        model.setData(price, "65000")
+        self._run_review_sync()
+
+        item = self.window.editor.invoice_items()[0]
+        self.assertEqual("65000", item.unit_price)
+        self.assertEqual("130000", item.amount)
+        self.assertEqual(1, item.price_overridden)
+        brush, tooltip = self._feedback(0)
+        self.assertIsNotNone(brush)
+        self.assertEqual("#fde2e2", brush.color().name())
+        self.assertIn("khác giá niêm yết", tooltip)
+
+    def test_catalog_price_difference_without_manual_edit_stays_yellow(self) -> None:
+        self.window._create_invoice()
+        product = self._product("Giấy A4")
+        self.window.editor.set_invoice_items(
+            self.window.current_invoice.id,
+            [
+                InvoiceItem(
+                    id="price-from-source",
+                    invoice_id=self.window.current_invoice.id,
+                    image_id="",
+                    line_number=1,
+                    description=product.name,
+                    product_code=product.code,
+                    unit=product.unit,
+                    actual_quantity="2",
+                    unit_price="65000",
+                    amount="130000",
+                    product_id=product.id,
+                    price_overridden=0,
+                )
+            ],
+        )
+
+        self._run_review_sync()
+
+        brush, tooltip = self._feedback(0)
+        self.assertIsNotNone(brush)
+        self.assertEqual("#fff1cc", brush.color().name())
+        self.assertIn("khác giá niêm yết", tooltip)
+
     def test_score_between_80_and_90_is_auto_applied_with_yellow_review(self) -> None:
         self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
@@ -212,6 +263,33 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         )
         self.assertIsNotNone(learned)
         self.assertEqual(product.id, learned.id)  # type: ignore[union-attr]
+
+    def test_enter_confirms_yellow_product_and_turns_row_white(self) -> None:
+        self.window._create_invoice()
+        self.window.editor.apply_ocr_rows(
+            [
+                {
+                    "description": "Phôi trắng A4 D",
+                    "actual_quantity": "1",
+                    "ocr_source_text": "Phôi trắng A4 D",
+                }
+            ]
+        )
+        self._run_review_sync()
+        self.assertEqual("#fff1cc", self._feedback(0)[0].color().name())
+        model = self.window.editor.model
+        table = self.window.editor.table
+        table.setCurrentIndex(model.index(0, model.column_for_key("description")))
+
+        QTest.keyClick(table, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self._run_review_sync()
+
+        self.assertIsNone(self._feedback(0)[0])
+        learned = self.window.product_repository.product_for_exact_alias(
+            "Phôi trắng A4 D"
+        )
+        self.assertIsNotNone(learned)
 
     def test_medium_match_stays_yellow_when_audit_data_is_also_missing(self) -> None:
         self.window._create_invoice()

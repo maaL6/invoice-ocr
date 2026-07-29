@@ -273,6 +273,13 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_invoice_items_product ON invoice_items(product_id);
     CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
     """,
+    """
+    ALTER TABLE invoice_images ADD COLUMN document_date TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images ADD COLUMN note_text TEXT NOT NULL DEFAULT '';
+    """,
+    """
+    ALTER TABLE invoice_items ADD COLUMN price_overridden INTEGER NOT NULL DEFAULT 0;
+    """,
 )
 
 

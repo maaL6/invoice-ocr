@@ -36,6 +36,9 @@ class ImageService:
             if not self.is_supported(source):
                 errors.append(f"Định dạng chưa được hỗ trợ: {source.name}")
                 continue
+            if self.repository.image_name_exists(invoice_id, source.name):
+                errors.append(f"Ảnh đã có trong hồ sơ, bỏ qua: {source.name}")
+                continue
 
             image_id = str(uuid4())
             target_dir = self.images_dir / invoice_id / image_id

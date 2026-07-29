@@ -91,6 +91,7 @@ class InvoiceRepositoryTest(unittest.TestCase):
                 unit_price="2500",
                 amount="20000",
                 ocr_source_text="BU LONGG M8",
+                price_overridden=1,
             )
         ]
 
@@ -102,6 +103,57 @@ class InvoiceRepositoryTest(unittest.TestCase):
         self.assertEqual("8", loaded[0].actual_quantity)
         self.assertEqual("20000", loaded[0].amount)
         self.assertEqual("BU LONGG M8", loaded[0].ocr_source_text)
+        self.assertEqual(1, loaded[0].price_overridden)
+
+    def test_empty_image_id_filters_only_legacy_rows(self) -> None:
+        invoice = self.repository.create()
+        image = self.repository.add_image(
+            invoice.id, "phieu.png", "images/phieu.png"
+        )
+        self.repository.replace_items(
+            invoice.id,
+            [
+                InvoiceItem(
+                    id="item-on-image",
+                    invoice_id=invoice.id,
+                    image_id=image.id,
+                    line_number=1,
+                    description="Dòng của ảnh",
+                )
+            ],
+            image_id=image.id,
+        )
+
+        self.assertEqual([], self.repository.list_items(invoice.id, image_id=""))
+        self.assertEqual(
+            ["item-on-image"],
+            [item.id for item in self.repository.list_items(invoice.id)],
+        )
+
+    def test_legacy_items_move_to_first_image_without_reinserting_ids(self) -> None:
+        invoice = self.repository.create()
+        image = self.repository.add_image(
+            invoice.id, "phieu.png", "images/phieu.png"
+        )
+        self.repository.replace_items(
+            invoice.id,
+            [
+                InvoiceItem(
+                    id="legacy-item",
+                    invoice_id=invoice.id,
+                    image_id="",
+                    line_number=1,
+                    description="Dòng cũ",
+                )
+            ],
+        )
+
+        moved = self.repository.move_legacy_items_to_image(invoice.id, image.id)
+
+        self.assertEqual(1, moved)
+        self.assertEqual([], self.repository.list_items(invoice.id, image_id=""))
+        items = self.repository.list_items(invoice.id, image_id=image.id)
+        self.assertEqual(["legacy-item"], [item.id for item in items])
 
     def test_image_ocr_status_is_persisted(self) -> None:
         invoice = self.repository.create()
@@ -119,6 +171,38 @@ class InvoiceRepositoryTest(unittest.TestCase):
         self.assertEqual("review", updated.ocr_status)
         self.assertEqual(0.86, updated.ocr_confidence)
         self.assertEqual("Cần kiểm tra mã số thuế", updated.ocr_message)
+
+    def test_image_metadata_and_manual_order_are_persisted(self) -> None:
+        invoice = self.repository.create()
+        first = self.repository.add_image(invoice.id, "phieu-10.png", "images/10.png")
+        second = self.repository.add_image(invoice.id, "phieu-2.png", "images/2.png")
+
+        updated = self.repository.update_image_metadata(
+            second.id,
+            document_date="28.7.2026",
+            note_text="Giao kho A",
+        )
+        self.repository.save_image_order(invoice.id, [second.id, first.id])
+
+        self.assertIsNotNone(updated)
+        images = self.repository.list_images(invoice.id)
+        self.assertEqual([second.id, first.id], [image.id for image in images])
+        self.assertEqual("28.7.2026", images[0].document_date)
+        self.assertEqual("Giao kho A", images[0].note_text)
+
+    def test_duplicate_image_name_check_is_case_insensitive_per_profile(self) -> None:
+        first_invoice = self.repository.create()
+        second_invoice = self.repository.create()
+        self.repository.add_image(
+            first_invoice.id, "Phieu-Xuat.PNG", "images/first.png"
+        )
+
+        self.assertTrue(
+            self.repository.image_name_exists(first_invoice.id, "phieu-xuat.png")
+        )
+        self.assertFalse(
+            self.repository.image_name_exists(second_invoice.id, "phieu-xuat.png")
+        )
 
 
 class LegacyOcrLabMigrationTest(unittest.TestCase):

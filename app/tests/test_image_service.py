@@ -45,6 +45,24 @@ class ImageServiceTest(unittest.TestCase):
         self.assertEqual("hoa-don.png", imported[0].original_name)
         self.assertEqual("pending", imported[0].ocr_status)
 
+    def test_import_skips_a_duplicate_filename_in_the_same_profile(self) -> None:
+        invoice = self.repository.create()
+        first_dir = self.root / "first"
+        second_dir = self.root / "second"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        first = first_dir / "hoa-don.png"
+        second = second_dir / "hoa-don.png"
+        first.write_bytes(ONE_PIXEL_PNG)
+        second.write_bytes(ONE_PIXEL_PNG)
+
+        imported, errors = self.service.import_images(invoice.id, [first, second])
+
+        self.assertEqual(1, len(imported))
+        self.assertEqual(1, len(errors))
+        self.assertIn("đã có", errors[0])
+        self.assertEqual(1, len(self.repository.list_images(invoice.id)))
+
     def test_rejects_unsupported_file(self) -> None:
         invoice = self.repository.create()
         source = self.root / "data.txt"
