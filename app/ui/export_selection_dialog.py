@@ -32,7 +32,7 @@ class ExportSelectionDialog(QDialog):
 
         hint = QLabel(
             "Chọn các hồ sơ cần xuất. Mỗi hồ sơ tạo một file Excel mới; "
-            "kết quả OCR đã lưu được dùng nguyên trạng."
+            "dữ liệu bảng đã lưu được dùng nguyên trạng và không chạy OCR."
         )
         hint.setWordWrap(True)
         hint.setObjectName("mutedText")

@@ -5,15 +5,16 @@ from __future__ import annotations
 from dataclasses import replace
 
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -22,8 +23,18 @@ from PySide6.QtWidgets import (
 
 from app.ocr.api_client import ModelListResult, OcrApiClient
 from app.ocr.models import DEFAULT_TABLE_PROMPT, ApiProfile, built_in_profiles
-from app.ocr.settings import OcrRunConfig
+from app.ocr.settings import OcrRunConfig, OcrSettingsStore, SessionCredentialStore
 from app.ui.background_task import BackgroundDispatchMixin
+
+
+class _ApiKeysEdit(QPlainTextEdit):
+    """Ô nhiều dòng có API tương thích QLineEdit cho các test/tích hợp cũ."""
+
+    def setText(self, value: str) -> None:
+        self.setPlainText(value)
+
+    def text(self) -> str:
+        return self.toPlainText()
 
 
 class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
@@ -52,26 +63,28 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.endpoint = QLineEdit()
         self.endpoint.setPlaceholderText("https://api.example.com/v1/chat/completions")
 
-        self.api_key = QLineEdit()
-        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key.setPlaceholderText("Nhập API key")
-        self.show_key = QCheckBox("Hiện API key")
-        self.show_key.toggled.connect(
-            lambda shown: self.api_key.setEchoMode(
-                QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
-            )
-        )
-        key_row = QWidget()
-        key_layout = QHBoxLayout(key_row)
-        key_layout.setContentsMargins(0, 0, 0, 0)
-        key_layout.setSpacing(8)
-        key_layout.addWidget(self.api_key, 1)
-        key_layout.addWidget(self.show_key)
+        self.api_key = _ApiKeysEdit()
+        self.api_key.setPlaceholderText("Mỗi dòng một API key")
+        self.api_key.setMaximumHeight(104)
         self.key_hint = QLabel(
-            "API key được lưu trong Windows Credential Manager, không ghi vào file cấu hình."
+            "Mỗi dòng một API key. Các key được lưu trực tiếp trong file JSON cấu hình."
         )
         self.key_hint.setObjectName("mutedText")
         self.key_hint.setWordWrap(True)
+
+        self.import_button = QPushButton("Nhập cấu hình…")
+        self.import_button.setObjectName("subtleButton")
+        self.import_button.clicked.connect(self._import_settings)
+        self.export_button = QPushButton("Xuất cấu hình…")
+        self.export_button.setObjectName("subtleButton")
+        self.export_button.clicked.connect(self._export_settings)
+        settings_buttons = QWidget()
+        settings_buttons_layout = QHBoxLayout(settings_buttons)
+        settings_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        settings_buttons_layout.setSpacing(8)
+        settings_buttons_layout.addWidget(self.import_button)
+        settings_buttons_layout.addWidget(self.export_button)
+        settings_buttons_layout.addStretch(1)
 
         self.model = QComboBox()
         self.model.setEditable(True)
@@ -92,13 +105,20 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.timeout_seconds.setRange(5, 600)
         self.timeout_seconds.setSuffix(" giây")
 
+        self.parallelism = QSpinBox()
+        self.parallelism.setRange(1, 32)
+        self.parallelism.setValue(3)
+        self.parallelism.setSuffix(" ảnh cùng lúc")
+
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.addRow("Nhà cung cấp", self.provider_combo)
         form.addRow("Endpoint", self.endpoint)
         form.addRow("Model", model_row)
-        form.addRow("API key", key_row)
+        form.addRow("API keys", self.api_key)
         form.addRow("", self.key_hint)
+        form.addRow("", settings_buttons)
+        form.addRow("Xử lý song song", self.parallelism)
         form.addRow("Timeout", self.timeout_seconds)
 
         note = QLabel(
@@ -156,6 +176,15 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.model.setEditText(profile.model)
         self.timeout_seconds.setValue(profile.timeout_seconds)
 
+    def _api_keys(self) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                line.strip()
+                for line in self.api_key.toPlainText().splitlines()
+                if line.strip()
+            )
+        )
+
     def _restore_from(self, current: OcrRunConfig) -> None:
         index = next(
             (
@@ -172,7 +201,8 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.provider_combo.blockSignals(False)
         self.endpoint.setText(current.profile.endpoint)
         self.model.setEditText(current.profile.model)
-        self.api_key.setText(current.api_key)
+        self.api_key.setPlainText("\n".join(current.api_keys))
+        self.parallelism.setValue(current.parallelism)
         self.timeout_seconds.setValue(current.profile.timeout_seconds)
 
     def _drop_background_results(self) -> bool:
@@ -186,43 +216,75 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         if self._models_running:
             return
         profile = self._profile_for_run()
-        if not profile.endpoint or not self.api_key.text().strip():
+        api_keys = self._api_keys()
+        if not profile.endpoint or not api_keys:
             QMessageBox.warning(
                 self,
                 "Thiếu cấu hình",
-                "Hãy nhập endpoint và API key trước khi kiểm tra kết nối.",
+                "Hãy nhập endpoint và ít nhất một API key trước khi kiểm tra kết nối.",
             )
             return
-        api_key = self.api_key.text().strip()
         previous_model = self.model.currentText().strip()
         self._models_running = True
         self.test_connection_button.setEnabled(False)
-        self.test_connection_button.setText("Đang kiểm tra…")
+        self.test_connection_button.setText(f"Đang kiểm tra {len(api_keys)} key…")
 
         def finish() -> None:
             self._models_running = False
             self.test_connection_button.setEnabled(True)
             self.test_connection_button.setText("Kiểm tra kết nối")
 
+        def work() -> object:
+            results: list[ModelListResult] = []
+            errors: list[str] = []
+            for index, api_key in enumerate(api_keys, start=1):
+                try:
+                    results.append(self.api_client.fetch_models(profile, api_key=api_key))
+                except Exception as error:
+                    errors.append(f"Key {index}: {error}")
+            return results, errors
+
         def succeeded(result: object) -> None:
             finish()
-            if not isinstance(result, ModelListResult) or not result.models:
+            if (
+                not isinstance(result, tuple)
+                or len(result) != 2
+                or not isinstance(result[0], list)
+                or not isinstance(result[1], list)
+            ):
+                QMessageBox.warning(
+                    self, "Không thể kiểm tra kết nối", "Kết quả kiểm tra không hợp lệ."
+                )
+                return
+            results, errors = result
+            valid_results = [item for item in results if isinstance(item, ModelListResult)]
+            if not valid_results:
                 QMessageBox.warning(
                     self,
                     "Không thể kiểm tra kết nối",
-                    "API phản hồi nhưng không trả danh sách model hợp lệ.",
+                    "\n".join(str(value) for value in errors[:8])
+                    or "Không API key nào trả danh sách model hợp lệ.",
                 )
                 return
+            models = tuple(
+                dict.fromkeys(
+                    model_id
+                    for item in valid_results
+                    for model_id in item.models
+                )
+            )
             self.model.clear()
-            self.model.addItems(list(result.models))
-            if previous_model and previous_model not in result.models:
+            self.model.addItems(list(models))
+            if previous_model and previous_model not in models:
                 self.model.insertItem(0, previous_model)
             selected = self.model.findText(previous_model)
             self.model.setCurrentIndex(selected if selected >= 0 else 0)
+            suffix = f", {len(errors)} key lỗi" if errors else ""
             QMessageBox.information(
                 self,
                 "Kết nối thành công",
-                f"Đã kết nối và nhận {len(result.models)} model.",
+                f"Đã kiểm tra {len(valid_results)}/{len(api_keys)} API key"
+                f" và nhận {len(models)} model{suffix}.",
             )
 
         def failed(message: str) -> None:
@@ -230,19 +292,19 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
             QMessageBox.warning(self, "Không thể kết nối OCR", message)
 
         self._start_background(
-            lambda: self.api_client.fetch_models(profile, api_key=api_key),
+            work,
             succeeded,
             failed,
         )
 
-    def _confirm(self) -> None:
+    def _config_from_form(self) -> OcrRunConfig | None:
         profile = self._profile_for_run()
         missing: list[str] = []
         if not profile.endpoint:
             missing.append("endpoint")
         if not profile.model:
             missing.append("model")
-        if not self.api_key.text().strip():
+        if not self._api_keys():
             missing.append("API key")
         if missing:
             QMessageBox.warning(
@@ -250,11 +312,65 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
                 "Thiếu thông tin cấu hình OCR",
                 "Cần bổ sung: " + ", ".join(missing) + ".",
             )
-            return
-        self._result_config = OcrRunConfig(
+            return None
+        return OcrRunConfig(
             profile=profile,
-            api_key=self.api_key.text().strip(),
+            api_keys=self._api_keys(),
+            parallelism=self.parallelism.value(),
         )
+
+    def _import_settings(self) -> None:
+        path, _selected_filter = QFileDialog.getOpenFileName(
+            self,
+            "Nhập cấu hình OCR",
+            "",
+            "JSON (*.json);;Tất cả tệp (*)",
+        )
+        if not path:
+            return
+        config = OcrSettingsStore.load_path(path)
+        if config is None:
+            QMessageBox.warning(
+                self, "Không thể nhập cấu hình", "File JSON không đúng định dạng cấu hình OCR."
+            )
+            return
+        self._restore_from(config)
+        QMessageBox.information(
+            self,
+            "Đã nhập cấu hình",
+            f"Đã nhập {len(config.api_keys)} API key từ file JSON.",
+        )
+
+    def _export_settings(self) -> None:
+        config = self._config_from_form()
+        if config is None:
+            return
+        path, _selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Xuất cấu hình OCR",
+            "ocr_settings.json",
+            "JSON (*.json);;Tất cả tệp (*)",
+        )
+        if not path:
+            return
+        try:
+            OcrSettingsStore(
+                path, credential_store=SessionCredentialStore()
+            ).save(config)
+        except Exception as error:
+            QMessageBox.warning(self, "Không thể xuất cấu hình", str(error))
+            return
+        QMessageBox.information(
+            self,
+            "Đã xuất cấu hình",
+            f"Đã xuất {len(config.api_keys)} API key vào:\n{path}",
+        )
+
+    def _confirm(self) -> None:
+        config = self._config_from_form()
+        if config is None:
+            return
+        self._result_config = config
         self.accept()
 
 

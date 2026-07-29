@@ -49,6 +49,7 @@ test-results/
 !.env.example
 secrets.*
 credentials.*
+ocr_settings.json
 .codex/
 .agents/
 

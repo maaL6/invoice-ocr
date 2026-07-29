@@ -5,6 +5,7 @@ import io
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -161,7 +162,9 @@ class ImageProcessor:
         rendered = self.apply_recipe(image, recipe)
         target_path = Path(target)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target_path.with_suffix(".tmp.jpg")
+        temporary = target_path.with_name(
+            f".{target_path.stem}-{uuid4().hex}.tmp.jpg"
+        )
         rendered.save(temporary, "JPEG", quality=92, optimize=True, subsampling=0)
         temporary.replace(target_path)
 
@@ -180,6 +183,7 @@ class ImageProcessor:
         *,
         rotation: int = 0,
         max_dimension: int = 1600,
+        fallback_to_full_frame: bool = True,
     ) -> tuple[tuple[float, float], ...]:
         image = self._open_normalized(source)
         if rotation:
@@ -208,7 +212,9 @@ class ImageProcessor:
             if len(approximation) == 4 and cv2.isContourConvex(approximation):
                 candidates.append((area, approximation.reshape(4, 2).astype(np.float32)))
         if not candidates:
-            return ((0.03, 0.03), (0.97, 0.03), (0.97, 0.97), (0.03, 0.97))
+            if fallback_to_full_frame:
+                return ((0.03, 0.03), (0.97, 0.03), (0.97, 0.97), (0.03, 0.97))
+            return ()
         points = self._order_points(max(candidates, key=lambda item: item[0])[1])
         return tuple(
             (float(x / image.width), float(y / image.height)) for x, y in points
@@ -221,6 +227,10 @@ class ImageProcessor:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 digest.update(chunk)
         return digest.hexdigest()
+
+    @staticmethod
+    def hash_text(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
     def _open_normalized(self, path_value: Path | str) -> Image.Image:
         with Image.open(path_value) as source:

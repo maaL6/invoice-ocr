@@ -26,6 +26,7 @@ from app.ocr.models import (  # noqa: E402
 )
 from app.services.image_service import ImageService  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
+from app.ui.invoice_table import RowFeedback  # noqa: E402
 from app.ocr.settings import OcrRunConfig  # noqa: E402
 
 
@@ -36,6 +37,9 @@ class _FakeOcrApiClient:
     error: str | None = None
     calls: list[dict[str, object]] = []
     gate: threading.Event | None = None
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
 
     def run(
         self,
@@ -48,23 +52,30 @@ class _FakeOcrApiClient:
         prompt: str = "",
     ) -> OcrRunResult:
         cls = type(self)
-        if cls.gate is not None:
-            cls.gate.wait(timeout=5)
-        cls.calls.append(
-            {
-                "profile_id": profile.id,
-                "api_key": api_key,
-                "filename": filename,
-                "mime_type": mime_type,
-                "prompt": prompt,
-                "size": len(image_bytes),
-            }
-        )
-        if cls.error:
-            raise OcrApiError(cls.error)
-        if cls.result is None:
-            raise AssertionError("_FakeOcrApiClient chưa được gán kết quả.")
-        return cls.result
+        with cls.lock:
+            cls.active += 1
+            cls.max_active = max(cls.max_active, cls.active)
+            cls.calls.append(
+                {
+                    "profile_id": profile.id,
+                    "api_key": api_key,
+                    "filename": filename,
+                    "mime_type": mime_type,
+                    "prompt": prompt,
+                    "size": len(image_bytes),
+                }
+            )
+        try:
+            if cls.gate is not None:
+                cls.gate.wait(timeout=5)
+            if cls.error:
+                raise OcrApiError(cls.error)
+            if cls.result is None:
+                raise AssertionError("_FakeOcrApiClient chưa được gán kết quả.")
+            return cls.result
+        finally:
+            with cls.lock:
+                cls.active -= 1
 
 
 class ProfileOcrFlowTest(unittest.TestCase):
@@ -85,11 +96,15 @@ class ProfileOcrFlowTest(unittest.TestCase):
         image = QImage(64, 48, QImage.Format.Format_RGB32)
         image.fill(0xFF4C86C6)
         self.assertTrue(image.save(str(self.source_image)))
+        self.second_source_image = root / "phieu-xuat-2.png"
+        self.assertTrue(image.save(str(self.second_source_image)))
 
         _FakeOcrApiClient.result = None
         _FakeOcrApiClient.error = None
         _FakeOcrApiClient.calls = []
         _FakeOcrApiClient.gate = None
+        _FakeOcrApiClient.active = 0
+        _FakeOcrApiClient.max_active = 0
         patcher = patch("app.ui.main_window.OcrApiClient", _FakeOcrApiClient)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -192,14 +207,144 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertIn("Giấy A4", payload.original_ocr_json)
         self.assertEqual('{"status": "success"}', payload.raw_response)
         self.assertEqual(image.edit_version, payload.source_edit_version)
+        self.assertEqual(stored.ocr_input_fingerprint, payload.source_ocr_input_fingerprint)
 
         call = _FakeOcrApiClient.calls[0]
         self.assertEqual("sk-test", call["api_key"])
-        self.assertEqual("image/png", call["mime_type"])
+        self.assertEqual("image/jpeg", call["mime_type"])
         self.assertEqual("preset-google-gemini", call["profile_id"])
         self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
         self.assertIn("Cần kiểm tra", self.window.image_viewer.ocr_status.text())
         self.assertIn("2 dòng", self.window.statusBar().currentMessage())
+
+    def test_recognize_all_uses_multiple_keys_in_parallel_and_saves_each_image(
+        self,
+    ) -> None:
+        self.window._create_invoice()
+        sources: list[Path] = []
+        for index in range(4):
+            source = self.data_dir / f"phieu-{index}.png"
+            image = QImage(64, 48, QImage.Format.Format_RGB32)
+            image.fill(0xFF4C86C6 + index)
+            self.assertTrue(image.save(str(source)))
+            sources.append(source)
+        self.window._import_images(sources)
+        self._wait_for_background()
+        profile = next(
+            item
+            for item in built_in_profiles()
+            if item.id == "preset-google-gemini"
+        )
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=("key-a", "key-b"),
+            parallelism=2,
+        )
+        _FakeOcrApiClient.result = self._success_result()
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+
+        self.window._request_all_ocr()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if _FakeOcrApiClient.max_active >= 2:
+                break
+            time.sleep(0.01)
+
+        self.assertEqual(2, _FakeOcrApiClient.max_active)
+        self.assertFalse(self.window.image_viewer.ocr_button.isEnabled())
+        self.assertFalse(self.window.image_viewer.ocr_all_button.isEnabled())
+        gate.set()
+        self._wait_for_background()
+
+        self.assertEqual(4, len(_FakeOcrApiClient.calls))
+        self.assertEqual(
+            {"key-a", "key-b"},
+            {str(call["api_key"]) for call in _FakeOcrApiClient.calls},
+        )
+        images = self.repository.list_images(self.window.current_invoice.id)  # type: ignore[union-attr]
+        for image in images:
+            self.assertIsNotNone(self.repository.get_image_ocr_payload(image.id))
+            self.assertEqual(
+                2,
+                len(self.repository.list_items(image.invoice_id, image_id=image.id)),
+            )
+        self.assertFalse(self.window._ocr_pending)
+        self.assertTrue(self.window.image_viewer.ocr_all_button.isEnabled())
+        self.assertIn("4/4 ảnh", self.window.statusBar().currentMessage())
+
+    def test_recognize_all_does_not_overwrite_manual_rows(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Dòng nhập tay phải được giữ")
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        self.assertEqual("Dòng nhập tay phải được giữ", model.data(description))
+        self.assertEqual([], self.repository.list_items(image.invoice_id, image.id))
+        self.assertIsNotNone(self.repository.get_image_ocr_payload(image.id))
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertIn("giữ nguyên dữ liệu", stored.ocr_message)
+
+    def test_ocr_rows_are_kept_when_switching_to_another_image_and_back(self) -> None:
+        first = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        self.window._request_ocr()
+        self._wait_for_background()
+        self.assertEqual(2, len(self.window.editor.invoice_items()))
+        first_item = self.window.editor.model.item_at(0)
+        assert first_item is not None
+        warning = RowFeedback("warning", "Cần giữ nguyên cảnh báo")
+        self.window.editor.model._match_review_feedback[first_item.id] = warning
+        self.window.editor.show_review_feedback(
+            {first_item.id: warning}, total=2
+        )
+        self.window.editor.model._alias_dirty_item_ids.add(first_item.id)
+        expected_status = self.window.editor.review_status.text()
+
+        self.window._import_images([self.second_source_image])
+        self._wait_for_background()
+        self.assertEqual(1, self.window.image_list.currentRow())
+        self.assertEqual([], self.window.editor.invoice_items())
+
+        self.window.image_list.setCurrentRow(0)
+        self.app.processEvents()
+
+        self.assertEqual(first.id, self.window._active_image_id)
+        self.assertEqual(2, len(self.window.editor.invoice_items()))
+        self.assertEqual("Giấy A4", self.window.editor.invoice_items()[0].description)
+        self.assertEqual(expected_status, self.window.editor.review_status.text())
+        self.assertEqual(
+            warning,
+            self.window.editor.model._match_review_feedback[first_item.id],
+        )
+        self.assertEqual(warning, self.window.editor.model._row_feedback[first_item.id])
+        self.assertIn(first_item.id, self.window.editor.model._alias_dirty_item_ids)
+
+    def test_save_persists_drafts_for_every_visited_image(self) -> None:
+        first = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = self._success_result()
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        self.window._import_images([self.second_source_image])
+        self._wait_for_background()
+        second = self.window._selected_image
+        assert second is not None
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        self.assertTrue(self.window._save_current())
+        self.assertEqual(2, len(self.repository.list_items(first.invoice_id, first.id)))
+        self.assertEqual(2, len(self.repository.list_items(second.invoice_id, second.id)))
 
     def test_ocr_result_is_automatically_matched_before_showing_table(self) -> None:
         self.window.product_repository.import_rows(
@@ -326,10 +471,14 @@ class ProfileOcrFlowTest(unittest.TestCase):
         image = self._prepare_invoice_with_image()
         self.window._ocr_config = self._config()
         result = self._success_result()
+        prepared = self.service.prepare_ocr_input(image)
+        image = prepared.image
         self.repository.save_image_ocr_payload(
             image.id,
             original_json=result.canonical.to_json(),
             raw_response="raw",
+            source_edit_version=image.edit_version,
+            source_ocr_input_fingerprint=image.ocr_input_fingerprint,
         )
 
         with patch.object(QMessageBox, "exec", return_value=None), patch.object(
@@ -451,7 +600,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
 
     def test_switching_image_keeps_ocr_button_locked_while_running(self) -> None:
-        """Đổi ảnh trong lúc OCR chạy: nút Nhận dạng OCR vẫn bị khóa."""
+        """Đổi ảnh trong lúc OCR chạy: nút Nhận diện vẫn bị khóa."""
         self.window._create_invoice()
         second_image = self.data_dir / "phieu-xuat-2.png"
         image = QImage(64, 48, QImage.Format.Format_RGB32)

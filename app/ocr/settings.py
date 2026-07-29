@@ -1,4 +1,4 @@
-"""Cấu hình OCR production và nơi lưu API key tách khỏi OCR Lab."""
+"""Cấu hình OCR production, gồm pool API key lưu trong JSON của ứng dụng."""
 
 from __future__ import annotations
 
@@ -10,12 +10,40 @@ from typing import Any, Protocol
 from app.ocr.models import ApiProfile
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class OcrRunConfig:
-    """Một cấu hình OCR đang hoạt động trong ứng dụng chính."""
+    """Một profile OCR và các API key có thể chạy song song.
+
+    ``api_key`` vẫn được nhận ở hàm khởi tạo và expose như property để giữ
+    tương thích với các tích hợp cũ; mã mới nên dùng ``api_keys``.
+    """
 
     profile: ApiProfile
-    api_key: str
+    api_keys: tuple[str, ...]
+    parallelism: int
+
+    def __init__(
+        self,
+        profile: ApiProfile,
+        api_key: str = "",
+        *,
+        api_keys: tuple[str, ...] | list[str] = (),
+        parallelism: int = 3,
+    ) -> None:
+        values = list(api_keys)
+        if api_key.strip() and not values:
+            values.append(api_key)
+        normalized = tuple(
+            dict.fromkeys(value.strip() for value in values if value.strip())
+        )
+        object.__setattr__(self, "profile", profile)
+        object.__setattr__(self, "api_keys", normalized)
+        object.__setattr__(self, "parallelism", max(1, min(32, int(parallelism))))
+
+    @property
+    def api_key(self) -> str:
+        """API key đầu tiên, dành cho luồng nhận diện một ảnh và mã cũ."""
+        return self.api_keys[0] if self.api_keys else ""
 
 
 class CredentialStore(Protocol):
@@ -98,7 +126,7 @@ def default_credential_store() -> CredentialStore:
 
 
 class OcrSettingsStore:
-    """Lưu một profile production; API key luôn đi qua credential store."""
+    """Lưu profile production và pool API key dạng plaintext trong JSON."""
 
     def __init__(
         self,
@@ -110,10 +138,19 @@ class OcrSettingsStore:
         self.credential_store = credential_store or default_credential_store()
 
     def load(self) -> OcrRunConfig | None:
-        if not self.path.is_file():
+        return self.load_path(self.path, credential_store=self.credential_store)
+
+    @staticmethod
+    def load_path(
+        path: Path | str,
+        *,
+        credential_store: CredentialStore | None = None,
+    ) -> OcrRunConfig | None:
+        source = Path(path)
+        if not source.is_file():
             return None
         try:
-            decoded = json.loads(self.path.read_text(encoding="utf-8"))
+            decoded = json.loads(source.read_text(encoding="utf-8"))
             profile_value = decoded.get("profile") if isinstance(decoded, dict) else None
             if not isinstance(profile_value, dict):
                 return None
@@ -122,18 +159,45 @@ class OcrSettingsStore:
             return None
         if not profile.id:
             return None
-        return OcrRunConfig(profile=profile, api_key=self.credential_store.read())
+        keys_value = decoded.get("api_keys", [])
+        if isinstance(keys_value, list):
+            api_keys = tuple(str(value).strip() for value in keys_value if str(value).strip())
+        else:
+            api_keys = ()
+        # Migration file version 1: key chưa nằm trong JSON mà ở Credential
+        # Manager. Sau lần Save kế tiếp cấu hình sẽ được ghi theo version 2.
+        if not api_keys and credential_store is not None:
+            legacy_key = credential_store.read().strip()
+            api_keys = (legacy_key,) if legacy_key else ()
+        try:
+            parallelism = int(decoded.get("parallelism", 3))
+        except (TypeError, ValueError):
+            parallelism = 3
+        return OcrRunConfig(
+            profile=profile,
+            api_keys=api_keys,
+            parallelism=parallelism,
+        )
 
     def save(self, config: OcrRunConfig) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(f"{self.path.suffix}.tmp")
         temporary.write_text(
             json.dumps(
-                {"version": 1, "profile": config.profile.to_dict()},
+                {
+                    "version": 2,
+                    "profile": config.profile.to_dict(),
+                    "parallelism": config.parallelism,
+                    "api_keys": list(config.api_keys),
+                },
                 ensure_ascii=False,
                 indent=2,
             ),
             encoding="utf-8",
         )
         temporary.replace(self.path)
-        self.credential_store.write(config.api_key)
+        # Xóa secret kiểu cũ để chỉ còn một nguồn dữ liệu là JSON version 2.
+        self.credential_store.write("")
+
+    def export_to(self, path: Path | str, config: OcrRunConfig) -> None:
+        OcrSettingsStore(path, credential_store=SessionCredentialStore()).save(config)

@@ -96,7 +96,7 @@ class OcrConfigDialogTest(unittest.TestCase):
 
         self.assertEqual(len(built_in_profiles()), dialog.provider_combo.count())
         self.assertFalse(hasattr(dialog, "prompt_editor"))
-        self.assertIn("Credential Manager", dialog.key_hint.text())
+        self.assertIn("file JSON", dialog.key_hint.text())
         self.assertEqual(QDialog.DialogCode.Rejected, dialog.result())
 
     def test_selecting_gemini_fills_endpoint_model_and_timeout(self) -> None:
@@ -134,6 +134,20 @@ class OcrConfigDialogTest(unittest.TestCase):
         self.assertEqual("gemini-3.5-flash", dialog.model.currentText())
         self.assertEqual(3, dialog.model.count())
 
+    def test_connection_checks_every_configured_api_key(self) -> None:
+        dialog = self._dialog()
+        self._select_provider(dialog, "google_gemini")
+        dialog.api_key.setText("key-one\nkey-two\nkey-one")
+
+        with patch.object(QMessageBox, "information", return_value=None):
+            dialog.test_connection_button.click()
+            self._wait_for_background(dialog)
+
+        self.assertEqual(
+            ["key-one", "key-two"],
+            [api_key for _profile, api_key in self.api_client.calls],
+        )
+
     def test_connection_failure_keeps_form_editable(self) -> None:
         dialog = self._dialog()
         self._select_provider(dialog, "google_gemini")
@@ -163,12 +177,14 @@ class OcrConfigDialogTest(unittest.TestCase):
                     "timeout_seconds": 45,
                 }
             ),
-            api_key="saved-key",
+            api_keys=("saved-key", "saved-key-2"),
+            parallelism=2,
         )
         dialog = self._dialog(current=current)
 
         self.assertEqual("gemini-custom", dialog.model.currentText())
-        self.assertEqual("saved-key", dialog.api_key.text())
+        self.assertEqual("saved-key\nsaved-key-2", dialog.api_key.text())
+        self.assertEqual(2, dialog.parallelism.value())
         self.assertEqual(45, dialog.timeout_seconds.value())
         self._click_save(dialog)
 
@@ -176,10 +192,11 @@ class OcrConfigDialogTest(unittest.TestCase):
         assert result is not None
         self.assertEqual(DEFAULT_TABLE_PROMPT, result.profile.prompt_text)
         self.assertEqual("saved-key", result.api_key)
+        self.assertEqual(("saved-key", "saved-key-2"), result.api_keys)
 
 
 class OcrSettingsStoreTest(unittest.TestCase):
-    def test_api_key_is_not_written_to_json(self) -> None:
+    def test_api_keys_are_written_to_json_and_can_be_exported(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "ocr_settings.json"
             credential = _MemoryCredentialStore()
@@ -194,15 +211,45 @@ class OcrSettingsStoreTest(unittest.TestCase):
                 id="production-google_gemini",
                 built_in=False,
             )
-            config = OcrRunConfig(profile=profile, api_key="secret-key")
+            config = OcrRunConfig(
+                profile=profile,
+                api_keys=("secret-key", "second-key"),
+                parallelism=2,
+            )
 
             store.save(config)
             decoded = json.loads(path.read_text(encoding="utf-8"))
             loaded = store.load()
 
-            self.assertNotIn("secret-key", json.dumps(decoded))
-            self.assertEqual("secret-key", credential.value)
+            self.assertEqual(2, decoded["version"])
+            self.assertEqual(["secret-key", "second-key"], decoded["api_keys"])
+            self.assertEqual(2, decoded["parallelism"])
+            self.assertEqual("", credential.value)
             self.assertEqual(config, loaded)
+
+            exported = Path(temporary) / "exported.json"
+            store.export_to(exported, config)
+            self.assertEqual(config, OcrSettingsStore.load_path(exported))
+
+    def test_version_one_migrates_key_from_credential_store(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ocr_settings.json"
+            profile = next(
+                profile
+                for profile in built_in_profiles()
+                if profile.request_mode == "google_gemini"
+            )
+            path.write_text(
+                json.dumps({"version": 1, "profile": profile.to_dict()}),
+                encoding="utf-8",
+            )
+            credential = _MemoryCredentialStore()
+            credential.value = "legacy-key"
+
+            loaded = OcrSettingsStore(path, credential_store=credential).load()
+
+            assert loaded is not None
+            self.assertEqual(("legacy-key",), loaded.api_keys)
 
 
 if __name__ == "__main__":

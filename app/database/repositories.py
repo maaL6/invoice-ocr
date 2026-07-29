@@ -259,6 +259,7 @@ class InvoiceRepository:
         original_json: str,
         raw_response: str = "",
         source_edit_version: int = 0,
+        source_ocr_input_fingerprint: str = "",
     ) -> InvoiceImageOcrPayload:
         """Lưu (upsert) payload OCR gốc của một ảnh hồ sơ."""
         payload = InvoiceImageOcrPayload(
@@ -267,19 +268,21 @@ class InvoiceRepository:
             raw_response=raw_response,
             updated_at=utc_now(),
             source_edit_version=source_edit_version,
+            source_ocr_input_fingerprint=source_ocr_input_fingerprint,
         )
         with self.database.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO invoice_image_ocr(
                     image_id, original_ocr_json, raw_response, updated_at,
-                    source_edit_version
-                ) VALUES (?, ?, ?, ?, ?)
+                    source_edit_version, source_ocr_input_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(image_id) DO UPDATE SET
                     original_ocr_json=excluded.original_ocr_json,
                     raw_response=excluded.raw_response,
                     updated_at=excluded.updated_at,
-                    source_edit_version=excluded.source_edit_version
+                    source_edit_version=excluded.source_edit_version,
+                    source_ocr_input_fingerprint=excluded.source_ocr_input_fingerprint
                 """,
                 (
                     payload.image_id,
@@ -287,6 +290,7 @@ class InvoiceRepository:
                     payload.raw_response,
                     payload.updated_at,
                     payload.source_edit_version,
+                    payload.source_ocr_input_fingerprint,
                 ),
             )
         return payload
@@ -383,6 +387,75 @@ class InvoiceRepository:
             connection.execute(
                 "DELETE FROM invoice_image_ocr WHERE image_id = ?", (image_id,)
             )
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        return self._image_from_row(row) if row else None
+
+    def update_image_rotation(
+        self, image_id: str, rotation: int
+    ) -> InvoiceImage | None:
+        """Persist a user rotation and invalidate every derived OCR artifact."""
+        now = utc_now()
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images SET
+                    rotation=?, processed_relative_path='', crop_points='',
+                    preset='original', ocr_input_relative_path='',
+                    ocr_input_fingerprint='', auto_crop_points='',
+                    auto_crop_detected=0, processing_status='ready',
+                    processing_message='', edit_version=edit_version + 1,
+                    updated_at=?, ocr_status='pending', ocr_confidence=NULL,
+                    ocr_message=''
+                WHERE id=?
+                """,
+                (rotation % 360, now, image_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            connection.execute(
+                "DELETE FROM invoice_image_ocr WHERE image_id = ?", (image_id,)
+            )
+            row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        return self._image_from_row(row) if row else None
+
+    def update_ocr_input_asset(
+        self,
+        image_id: str,
+        *,
+        expected_edit_version: int,
+        relative_path: str,
+        fingerprint: str,
+        crop_points: str,
+        crop_detected: bool,
+        message: str = "",
+    ) -> InvoiceImage | None:
+        """Attach a derived OCR JPEG only if its source version is still current."""
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoice_images SET
+                    ocr_input_relative_path=?, ocr_input_fingerprint=?,
+                    auto_crop_points=?, auto_crop_detected=?,
+                    processing_status='ready', processing_message=?, updated_at=?
+                WHERE id=? AND edit_version=?
+                """,
+                (
+                    relative_path,
+                    fingerprint,
+                    crop_points,
+                    int(crop_detected),
+                    message,
+                    utc_now(),
+                    image_id,
+                    expected_edit_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return None
             row = connection.execute(
                 "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
             ).fetchone()

@@ -1,16 +1,29 @@
 from __future__ import annotations
 
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from app.database.repositories import InvoiceRepository
-from app.domain.invoice import InvoiceImage
+from app.domain.invoice import InvoiceImage, InvoiceImageOcrPayload
 from app.services.image_processing import (
     SUPPORTED_IMAGE_EXTENSIONS,
     ImageEditRecipe,
     ImageProcessor,
 )
+
+
+OCR_PREPROCESS_VERSION = "document-auto-crop/1"
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedOcrImage:
+    image: InvoiceImage
+    path: Path
+    crop_detected: bool
+    reused: bool = False
 
 
 class ImageService:
@@ -20,6 +33,8 @@ class ImageService:
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.repository = repository
         self.processor = ImageProcessor()
+        self._prepare_locks_guard = Lock()
+        self._prepare_locks: dict[str, Lock] = {}
 
     @staticmethod
     def is_supported(path: Path | str) -> bool:
@@ -98,7 +113,36 @@ class ImageService:
         return self.absolute_path(image)
 
     def ocr_input_path(self, image: InvoiceImage) -> Path:
+        if image.ocr_input_relative_path:
+            path = self.data_dir / Path(image.ocr_input_relative_path)
+            if path.is_file():
+                return path
         return self.display_path(image)
+
+    def expected_ocr_input_fingerprint(self, image: InvoiceImage) -> str:
+        checksum = image.original_checksum or self.processor.checksum(
+            self.absolute_path(image)
+        )
+        value = f"{checksum}:{image.rotation % 360}:{OCR_PREPROCESS_VERSION}"
+        return self.processor.hash_text(value)
+
+    def is_ocr_payload_current(
+        self, image: InvoiceImage, payload: InvoiceImageOcrPayload | None
+    ) -> bool:
+        if (
+            payload is None
+            or not payload.original_ocr_json.strip()
+            or payload.source_edit_version != image.edit_version
+        ):
+            return False
+        try:
+            return bool(
+                self.verify_original(image)
+                and payload.source_ocr_input_fingerprint
+                == self.expected_ocr_input_fingerprint(image)
+            )
+        except OSError:
+            return False
 
     def recipe_for(self, image: InvoiceImage) -> ImageEditRecipe:
         return ImageEditRecipe.from_values(
@@ -122,6 +166,97 @@ class ImageService:
         return self.processor.detect_document(
             self.absolute_path(image), rotation=rotation
         )
+
+    def save_rotation(self, image: InvoiceImage, rotation: int) -> InvoiceImage:
+        """Persist rotation without exposing or retaining an editable crop."""
+        previous_processed = self.display_path(image) if image.processed_relative_path else None
+        previous_ocr = (
+            self.data_dir / Path(image.ocr_input_relative_path)
+            if image.ocr_input_relative_path
+            else None
+        )
+        updated = self.repository.update_image_rotation(image.id, rotation)
+        if updated is None:
+            raise LookupError("Không tìm thấy ảnh để lưu góc xoay.")
+        for path in (previous_processed, previous_ocr):
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return updated
+
+    def prepare_ocr_input(self, image: InvoiceImage) -> PreparedOcrImage:
+        """Create/cache a JPEG from the current rotation and automatic crop."""
+        with self._prepare_locks_guard:
+            prepare_lock = self._prepare_locks.setdefault(image.id, Lock())
+        with prepare_lock:
+            current = self.repository.get_image(image.id)
+            if current is None:
+                raise LookupError("Ảnh đã bị xóa trước khi chuẩn bị OCR.")
+            if not self.verify_original(current):
+                raise RuntimeError(
+                    "Ảnh gốc đã thay đổi ngoài ứng dụng; chưa thể chuẩn bị OCR."
+                )
+            fingerprint = self.expected_ocr_input_fingerprint(current)
+            cached = self.ocr_input_path(current)
+            if (
+                current.ocr_input_relative_path
+                and current.ocr_input_fingerprint == fingerprint
+                and cached.is_file()
+            ):
+                return PreparedOcrImage(
+                    current, cached, bool(current.auto_crop_detected), reused=True
+                )
+
+            points = self.processor.detect_document(
+                self.absolute_path(current),
+                rotation=current.rotation,
+                fallback_to_full_frame=False,
+            )
+            recipe = ImageEditRecipe(
+                rotation=current.rotation,
+                crop_points=points,
+                preset="original",
+            )
+            target = self.absolute_path(current).parent / f"ocr-input-{fingerprint[:16]}.jpg"
+            self.processor.render(self.absolute_path(current), target, recipe)
+            if not self.verify_original(current):
+                target.unlink(missing_ok=True)
+                raise RuntimeError(
+                    "Ảnh gốc thay đổi trong lúc chuẩn bị OCR; kết quả đã được hủy."
+                )
+            relative = target.relative_to(self.data_dir).as_posix()
+            message = (
+                "Đã tự phát hiện và cắt vùng ảnh."
+                if points
+                else "Không phát hiện được vùng; OCR toàn bộ ảnh đã xoay."
+            )
+            updated = self.repository.update_ocr_input_asset(
+                current.id,
+                expected_edit_version=current.edit_version,
+                relative_path=relative,
+                fingerprint=fingerprint,
+                crop_points=recipe.crop_json(),
+                crop_detected=bool(points),
+                message=message,
+            )
+            if updated is None:
+                target.unlink(missing_ok=True)
+                raise RuntimeError(
+                    "Ảnh đã thay đổi trong lúc chuẩn bị OCR; hãy thử lại."
+                )
+            if (
+                current.ocr_input_relative_path
+                and current.ocr_input_relative_path != relative
+            ):
+                try:
+                    (self.data_dir / Path(current.ocr_input_relative_path)).unlink(
+                        missing_ok=True
+                    )
+                except OSError:
+                    pass
+            return PreparedOcrImage(updated, target, bool(points))
 
     def save_edits(
         self, image: InvoiceImage, recipe: ImageEditRecipe
@@ -190,7 +325,11 @@ class ImageService:
             shutil.rmtree(parent)
             return
         original.unlink(missing_ok=True)
-        for relative in (image.thumbnail_relative_path, image.processed_relative_path):
+        for relative in (
+            image.thumbnail_relative_path,
+            image.processed_relative_path,
+            image.ocr_input_relative_path,
+        ):
             if relative:
                 (self.data_dir / Path(relative)).unlink(missing_ok=True)
 

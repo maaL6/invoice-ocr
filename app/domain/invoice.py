@@ -47,6 +47,10 @@ class InvoiceImage:
     ocr_message: str = ""
     thumbnail_relative_path: str = ""
     processed_relative_path: str = ""
+    ocr_input_relative_path: str = ""
+    ocr_input_fingerprint: str = ""
+    auto_crop_points: str = ""
+    auto_crop_detected: int = 0
     mime_type: str = ""
     width: int = 0
     height: int = 0
@@ -75,6 +79,7 @@ class InvoiceImageOcrPayload:
     # Phiên bản ảnh xử lý đã thực sự được gửi OCR. None nghĩa là payload cũ
     # không thể chứng minh còn khớp với pixels hiện tại.
     source_edit_version: int | None = None
+    source_ocr_input_fingerprint: str = ""
 
 
 @dataclass(slots=True)

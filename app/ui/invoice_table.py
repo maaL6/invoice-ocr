@@ -68,6 +68,35 @@ class _TableSnapshot:
     match_review_feedback: dict[str, RowFeedback]
 
 
+@dataclass(slots=True)
+class InvoiceTableDraft:
+    """Complete in-memory table state retained while another image is shown."""
+
+    items: list[InvoiceItem]
+    row_feedback: dict[str, RowFeedback]
+    match_review_feedback: dict[str, RowFeedback]
+    alias_dirty_item_ids: set[str]
+    undo_stack: list[_TableSnapshot]
+    redo_stack: list[_TableSnapshot]
+    review_status: str
+
+    def editable_items(self) -> list[InvoiceItem]:
+        result: list[InvoiceItem] = []
+        for item in self.items:
+            if item.has_content():
+                result.append(replace(item, line_number=len(result) + 1))
+        return result
+
+    def alias_learning_candidates(self) -> list[InvoiceItem]:
+        return [
+            replace(item)
+            for item in self.items
+            if item.id in self.alias_dirty_item_ids
+            and item.ocr_source_text.strip()
+            and item.product_id is not None
+        ]
+
+
 ROW_FEEDBACK_COLORS = {
     "warning": "#fff1cc",
     "error": "#fde2e2",
@@ -339,6 +368,35 @@ class InvoiceTableModel(QAbstractTableModel):
         self._batch_depth = 0
         self._batch_snapshot = None
         self._revision += 1
+
+    @staticmethod
+    def _copy_snapshot(snapshot: _TableSnapshot) -> _TableSnapshot:
+        return _TableSnapshot(
+            items=[replace(item) for item in snapshot.items],
+            alias_dirty_item_ids=set(snapshot.alias_dirty_item_ids),
+            match_review_feedback=dict(snapshot.match_review_feedback),
+        )
+
+    def create_draft(self, review_status: str) -> InvoiceTableDraft:
+        return InvoiceTableDraft(
+            items=[replace(item) for item in self._items],
+            row_feedback=dict(self._row_feedback),
+            match_review_feedback=dict(self._match_review_feedback),
+            alias_dirty_item_ids=set(self._alias_dirty_item_ids),
+            undo_stack=[self._copy_snapshot(value) for value in self._undo_stack],
+            redo_stack=[self._copy_snapshot(value) for value in self._redo_stack],
+            review_status=review_status,
+        )
+
+    def restore_draft(
+        self, invoice_id: str, image_id: str, draft: InvoiceTableDraft
+    ) -> None:
+        self.load_items(invoice_id, draft.items, image_id=image_id)
+        self._row_feedback = dict(draft.row_feedback)
+        self._match_review_feedback = dict(draft.match_review_feedback)
+        self._alias_dirty_item_ids = set(draft.alias_dirty_item_ids)
+        self._undo_stack = [self._copy_snapshot(value) for value in draft.undo_stack]
+        self._redo_stack = [self._copy_snapshot(value) for value in draft.redo_stack]
 
     @property
     def revision(self) -> int:
@@ -1583,6 +1641,16 @@ class InvoiceTableEditor(QFrame):
 
     def invoice_items(self) -> list[InvoiceItem]:
         return self.model.editable_items()
+
+    def create_draft(self) -> InvoiceTableDraft:
+        return self.model.create_draft(self.review_status.text())
+
+    def restore_draft(
+        self, invoice_id: str, image_id: str, draft: InvoiceTableDraft
+    ) -> None:
+        self.setEnabled(True)
+        self.model.restore_draft(invoice_id, image_id, draft)
+        self.review_status.setText(draft.review_status)
 
     def content_rows(self) -> list[tuple[int, InvoiceItem]]:
         """Snapshot (chỉ số dòng, bản sao item) cho khớp sản phẩm/đối soát."""

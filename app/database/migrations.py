@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 from app.database.connection import Database
 
 
@@ -274,6 +276,19 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
     """,
     """
+    ALTER TABLE invoice_images
+        ADD COLUMN ocr_input_relative_path TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images
+        ADD COLUMN ocr_input_fingerprint TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images
+        ADD COLUMN auto_crop_points TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invoice_images
+        ADD COLUMN auto_crop_detected INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE invoice_image_ocr
+        ADD COLUMN source_ocr_input_fingerprint TEXT NOT NULL DEFAULT '';
+    """,
+    """
     ALTER TABLE invoice_images ADD COLUMN document_date TEXT NOT NULL DEFAULT '';
     ALTER TABLE invoice_images ADD COLUMN note_text TEXT NOT NULL DEFAULT '';
     """,
@@ -283,11 +298,63 @@ MIGRATIONS: tuple[str, ...] = (
 )
 
 
+_COMPATIBLE_COLUMN_MIGRATIONS: dict[int, tuple[tuple[str, str, str], ...]] = {
+    # Hai nhánh từng phát hành migration 12/13 với nội dung khác nhau. Áp từng
+    # cột giúp database đã chạy một trong hai lịch sử vẫn nâng cấp an toàn.
+    12: (
+        ("invoice_images", "ocr_input_relative_path", "TEXT NOT NULL DEFAULT ''"),
+        ("invoice_images", "ocr_input_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+        ("invoice_images", "auto_crop_points", "TEXT NOT NULL DEFAULT ''"),
+        ("invoice_images", "auto_crop_detected", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "invoice_image_ocr",
+            "source_ocr_input_fingerprint",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+    ),
+    13: (
+        ("invoice_images", "document_date", "TEXT NOT NULL DEFAULT ''"),
+        ("invoice_images", "note_text", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    14: (
+        ("invoice_items", "price_overridden", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+}
+
+
+def _ensure_columns(
+    connection: sqlite3.Connection,
+    columns: tuple[tuple[str, str, str], ...],
+) -> None:
+    known_by_table: dict[str, set[str]] = {}
+    for table, column, definition in columns:
+        known = known_by_table.setdefault(
+            table,
+            {
+                str(row[1])
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            },
+        )
+        if column in known:
+            continue
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        known.add(column)
+
+
 def run_migrations(database: Database) -> None:
     with database.connect() as connection:
         current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         for version, script in enumerate(MIGRATIONS, start=1):
             if version <= current_version:
                 continue
-            connection.executescript(script)
+            compatible_columns = _COMPATIBLE_COLUMN_MIGRATIONS.get(version)
+            if compatible_columns is None:
+                connection.executescript(script)
+            else:
+                _ensure_columns(connection, compatible_columns)
             connection.execute(f"PRAGMA user_version = {version}")
+
+        # Reconcile databases whose user_version already came from either
+        # divergent branch, so skipped version numbers cannot hide missing columns.
+        for columns in _COMPATIBLE_COLUMN_MIGRATIONS.values():
+            _ensure_columns(connection, columns)

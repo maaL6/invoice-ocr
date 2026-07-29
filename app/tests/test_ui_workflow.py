@@ -293,13 +293,15 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertIn("Chưa nhận dạng", self.window.image_list.currentItem().text())
         self.assertTrue(viewer.view.has_image())
         self.assertTrue(viewer.ocr_button.isEnabled())
+        self.assertTrue(viewer.ocr_all_button.isEnabled())
+        self.assertEqual("Nhận diện tất cả", viewer.ocr_all_button.text())
         viewer.view.actual_size()
         viewer.view.zoom_by(1.2)
         self.assertEqual(120, viewer.view.zoom_percent())
         viewer.view.rotate_image(90)
         self.assertEqual(90, viewer.view._rotation)
 
-    def test_image_edit_flow_persists_rotation_crop_and_preset(self) -> None:
+    def test_rotation_is_saved_automatically_without_edit_mode(self) -> None:
         self.window._create_invoice()
         self.window._import_images([self.source_image])
         self._wait_for_background()
@@ -307,42 +309,22 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertIsNotNone(original_image)
         assert original_image is not None
 
-        self.window._begin_image_edit()
-        self.app.processEvents()
-        self.assertIs(original_image, self.window._editing_image)
-        self.assertTrue(self.window.image_viewer.edit_tools.isVisibleTo(self.window))
-        self.assertFalse(self.window.image_list.isEnabled())
-
         self.window._rotate_image_edit(90)
-        self.window._toggle_crop_edit(True)
-        points = ((0.1, 0.08), (0.9, 0.12), (0.88, 0.9), (0.12, 0.86))
-        self.window.image_viewer.set_crop_points(points)
-        self.window._change_image_preset("auto")
-        self.app.processEvents()
-
-        self.assertEqual(4, len(self.window.image_viewer.current_crop_points()))
-        self.window.image_viewer.compare_button.setChecked(True)
-        self.app.processEvents()
-        self.assertEqual((), self.window.image_viewer.current_crop_points())
-        self.window.image_viewer.compare_button.setChecked(False)
-        self.app.processEvents()
-        self.assertEqual(4, len(self.window.image_viewer.current_crop_points()))
-        self.assertTrue(self.window._save_image_edit())
         self._wait_for_background()
-        self.assertIsNone(self.window._editing_image)
 
         saved = self.window.repository.get_image(original_image.id)
         self.assertIsNotNone(saved)
         assert saved is not None
         self.assertEqual(90, saved.rotation)
-        self.assertEqual("auto", saved.preset)
-        self.assertEqual(4, len(self.window.image_service.recipe_for(saved).crop_points))
-        self.assertTrue(self.window.image_service.display_path(saved).is_file())
+        self.assertEqual("original", saved.preset)
+        self.assertEqual("", saved.crop_points)
+        self.assertEqual("", saved.processed_relative_path)
         self.assertTrue(self.window.image_service.verify_original(saved))
         self.assertIsNone(self.window._editing_image)
-        self.assertTrue(self.window.image_list.isEnabled())
+        self.assertFalse(self.window.image_viewer.edit_button.isVisible())
+        self.assertFalse(self.window.image_viewer.edit_tools.isVisible())
 
-    def test_cancel_image_edit_does_not_persist_preview_changes(self) -> None:
+    def test_second_auto_rotation_uses_the_saved_angle(self) -> None:
         self.window._create_invoice()
         self.window._import_images([self.source_image])
         self._wait_for_background()
@@ -350,15 +332,15 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertIsNotNone(original_image)
         assert original_image is not None
 
-        self.window._begin_image_edit()
         self.window._rotate_image_edit(90)
-        self.window._change_image_preset("black_white")
-        self.window._cancel_image_edit()
+        self._wait_for_background()
+        self.window._rotate_image_edit(90)
+        self._wait_for_background()
 
         stored = self.window.repository.get_image(original_image.id)
         self.assertIsNotNone(stored)
         assert stored is not None
-        self.assertEqual(0, stored.rotation)
+        self.assertEqual(180, stored.rotation)
         self.assertEqual("original", stored.preset)
         self.assertEqual("", stored.processed_relative_path)
 

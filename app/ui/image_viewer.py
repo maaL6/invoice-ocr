@@ -252,6 +252,7 @@ class ImageGraphicsView(QGraphicsView):
 
 class ImageViewer(QFrame):
     ocr_requested = Signal()
+    ocr_all_requested = Signal()
     edit_requested = Signal()
     rotation_requested = Signal(int)
     crop_toggled = Signal(bool)
@@ -269,12 +270,14 @@ class ImageViewer(QFrame):
         title: str = "Ảnh chứng từ",
         empty_caption: str = "Chọn ảnh ở danh sách bên trái để xem",
         show_ocr_controls: bool = True,
+        show_edit_controls: bool = True,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("imagePanel")
         self._pixmap = QPixmap()
         self._display_name = ""
         self._empty_caption = empty_caption
+        self._show_edit_controls = show_edit_controls
         # Khóa riêng cho nút OCR: giữ nút tắt khi một ảnh đang nhận dạng,
         # kể cả khi người dùng đổi ảnh làm _set_tools_enabled chạy lại.
         self._ocr_locked = False
@@ -357,10 +360,16 @@ class ImageViewer(QFrame):
 
         self.ocr_status = QLabel(OCR_STATUS_LABELS["pending"])
         self.ocr_status.setObjectName("ocrStatus")
-        self.ocr_button = QPushButton("Nhận dạng OCR")
+        self.ocr_button = QPushButton("Nhận diện")
         self.ocr_button.setObjectName("ocrButton")
         self.ocr_button.setToolTip("Nhận dạng bảng dữ liệu từ ảnh bằng API OCR")
         self.ocr_button.clicked.connect(self.ocr_requested.emit)
+        self.ocr_all_button = QPushButton("Nhận diện tất cả")
+        self.ocr_all_button.setObjectName("ocrButton")
+        self.ocr_all_button.setToolTip(
+            "Nhận dạng song song tất cả ảnh chưa có kết quả hợp lệ trong hồ sơ"
+        )
+        self.ocr_all_button.clicked.connect(self.ocr_all_requested.emit)
 
         self.ocr_tools = QWidget()
         ocr_tools = QHBoxLayout(self.ocr_tools)
@@ -369,6 +378,7 @@ class ImageViewer(QFrame):
         ocr_tools.addWidget(self.ocr_status)
         ocr_tools.addStretch(1)
         ocr_tools.addWidget(self.ocr_button)
+        ocr_tools.addWidget(self.ocr_all_button)
         self.ocr_tools.setVisible(show_ocr_controls)
 
         layout = QVBoxLayout(self)
@@ -383,6 +393,9 @@ class ImageViewer(QFrame):
         layout.addWidget(self.view, 1)
         self._set_tools_enabled(False)
         self.set_edit_mode(False)
+        if not self._show_edit_controls:
+            self.edit_button.hide()
+            self.edit_tools.hide()
 
         self.rotate_left_button.clicked.disconnect()
         self.rotate_right_button.clicked.disconnect()
@@ -452,8 +465,8 @@ class ImageViewer(QFrame):
         self.view.set_pixmap(pixmap)
 
     def set_edit_mode(self, editing: bool, recipe: ImageEditRecipe | None = None) -> None:
-        self.edit_tools.setVisible(editing)
-        self.edit_button.setVisible(not editing)
+        self.edit_tools.setVisible(editing and self._show_edit_controls)
+        self.edit_button.setVisible(not editing and self._show_edit_controls)
         self.crop_button.blockSignals(True)
         self.crop_button.setChecked(False)
         self.crop_button.blockSignals(False)
@@ -517,13 +530,20 @@ class ImageViewer(QFrame):
         return QSize(300, 360)
 
     def set_ocr_locked(self, locked: bool) -> None:
-        """Khóa/mở nút Nhận dạng OCR trong lúc một ảnh đang chạy OCR.
+        """Khóa/mở nút Nhận diện trong lúc một ảnh đang chạy OCR.
 
         Trạng thái khóa được _set_tools_enabled tôn trọng, nên đổi ảnh
         (set_image/set_image_data) không bật lại nút khi OCR còn chạy.
         """
         self._ocr_locked = locked
         self.ocr_button.setEnabled(not locked and not self._pixmap.isNull())
+        self.ocr_all_button.setEnabled(not locked and not self._pixmap.isNull())
+
+    def set_ocr_all_progress(self, done: int | None = None, total: int = 0) -> None:
+        if done is None:
+            self.ocr_all_button.setText("Nhận diện tất cả")
+        else:
+            self.ocr_all_button.setText(f"Đang nhận diện {done}/{total}")
 
     def set_image_edit_locked(self, locked: bool) -> None:
         """Khóa thao tác làm đổi pixels của ảnh đang được gửi OCR."""
@@ -546,6 +566,7 @@ class ImageViewer(QFrame):
         self.rotate_right_button.setEnabled(edit_enabled)
         self.edit_button.setEnabled(edit_enabled)
         self.ocr_button.setEnabled(enabled and not self._ocr_locked)
+        self.ocr_all_button.setEnabled(enabled and not self._ocr_locked)
 
     def _update_zoom_label(self, percent: int) -> None:
         self.zoom_label.setText(f"{percent}%")

@@ -39,7 +39,7 @@ class MainWindowOcrMenuTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_main_app_has_settings_menu_but_no_batch_lab_action(self) -> None:
+    def test_main_app_has_settings_and_export_only_batch_action(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             database = Database(root / "invoice.sqlite3")
@@ -62,7 +62,10 @@ class MainWindowOcrMenuTest(unittest.TestCase):
             ]
             self.assertIn("Cài đặt", menu_titles)
             self.assertIn("Cấu hình OCR…", action_titles)
-            self.assertFalse(hasattr(window, "batch_ocr_action"))
+            self.assertTrue(hasattr(window, "batch_ocr_action"))
+            self.assertIs(window.batch_ocr_action, window.export_action)
+            self.assertIn("Xuất Excel hàng loạt…", action_titles)
+            self.assertFalse(hasattr(window, "_open_batch_ocr"))
             self.assertFalse(hasattr(window, "_batch_window"))
 
 

@@ -52,6 +52,16 @@ class ImageProcessingTest(unittest.TestCase):
         self.assertAlmostEqual(0.15, top_left[0], delta=0.08)
         self.assertAlmostEqual(0.12, top_left[1], delta=0.08)
 
+    def test_detect_document_can_signal_no_region_for_ocr_fallback(self) -> None:
+        blank = self.root / "blank.png"
+        Image.new("RGB", (200, 100), "white").save(blank)
+
+        points = self.processor.detect_document(
+            blank, fallback_to_full_frame=False
+        )
+
+        self.assertEqual((), points)
+
     def test_every_preset_produces_valid_rgb_preview(self) -> None:
         for preset in PRESET_LABELS:
             with self.subTest(preset=preset):

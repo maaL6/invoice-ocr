@@ -104,11 +104,17 @@ cửa sổ Lab, không dùng session của Lab và không phụ thuộc vào dat
 
 Trong ứng dụng chính, người dùng cấu hình một API đang hoạt động tại menu
 **Cài đặt → Cấu hình OCR…**. Endpoint, provider, model và timeout được lưu trong
-dữ liệu ứng dụng; API key được giữ trong Windows Credential Manager. Prompt và
-schema đầu ra do ứng dụng quản lý nội bộ.
+dữ liệu ứng dụng. Có thể nhập nhiều API key (mỗi dòng một key), chọn số ảnh xử lý
+song song và nhập/xuất toàn bộ cấu hình bằng file JSON. Các API key được lưu trực
+tiếp trong `ocr_settings.json`. Prompt và schema đầu ra do ứng dụng quản lý nội bộ.
 
-Sau khi cấu hình, người dùng chỉ cần chọn ảnh và bấm **Nhận dạng OCR**. Ứng dụng
-tự chạy chuỗi: gửi phiên bản ảnh hiện tại → chuẩn hóa kết quả → khớp danh mục
+Sau khi cấu hình, người dùng chỉ cần xoay ảnh nếu cần rồi bấm **Nhận diện**, hoặc
+bấm **Nhận diện tất cả** để xử lý song song các ảnh chưa có kết quả hợp lệ trong
+hồ sơ đang mở. Mỗi API key giữ tối đa một request đang chạy; kết quả hợp lệ đã lưu
+được dùng lại và dữ liệu bảng người dùng đã sửa không bị ghi đè.
+Ứng dụng tự lưu góc xoay, phát hiện vùng giấy và tạo JPEG đầu vào; nếu không phát
+hiện được vùng thì dùng toàn bộ ảnh đã xoay. Sau đó ứng dụng chạy chuỗi: gửi ảnh
+đã chuẩn bị → chuẩn hóa kết quả → khớp danh mục
 sản phẩm → tự điền kết quả từ 50 điểm trở lên → đối soát dữ liệu. Kết quả từ 50
 đến dưới 90 vẫn được điền nhưng giữ nền vàng và tooltip yêu cầu kiểm tra lại; từ
 90 trở lên được xem là khớp chắc chắn. Toàn bộ bước khớp và đối soát chạy nền,
@@ -126,11 +132,11 @@ lúc lưu hồ sơ.
 - Khung ảnh hỗ trợ zoom bằng con lăn, kéo để di chuyển, fit, xem 1:1 và xoay 90°.
 - Đọc đúng chiều ảnh theo EXIF; hỗ trợ JPEG, PNG, BMP, TIFF và HEIC/HEIF.
 - Tạo thumbnail riêng khi nhập ảnh để danh sách tải nhanh; file gốc được giữ nguyên và kiểm tra bằng checksum.
-- Chế độ chỉnh ảnh cho phép tự phát hiện tờ giấy, kéo bốn góc, cắt phối cảnh, xoay và xem trước.
-- Các preset gồm: gốc, tự động, thiếu sáng, chữ mờ, khử bóng và trắng đen.
-- Có thể so sánh ảnh gốc, hủy bản xem trước, lưu thành bản xử lý riêng hoặc khôi phục về ảnh gốc.
-- Tạo xem trước, phát hiện vùng giấy và lưu ảnh chạy nền để không làm đứng giao diện.
-- Khi đã lưu chỉnh sửa, đường dẫn đầu vào OCR tự dùng bản xử lý; nếu khôi phục thì quay lại file gốc.
+- Ứng dụng chính chỉ hiển thị thao tác xoay; góc xoay được tự lưu mà không cần mở chế độ chỉnh ảnh.
+- Trước khi OCR, ứng dụng tự phát hiện/cắt vùng giấy trong nền; nếu không phát hiện được thì OCR toàn bộ ảnh đã xoay.
+- Ảnh người dùng xem và JPEG gửi OCR được lưu riêng nên thao tác cắt ngầm không thay đổi khung xem.
+- OCR hàng loạt dùng pool API key để xử lý song song theo giới hạn cấu hình, dùng lại payload còn hợp lệ và lưu trạng thái từng ảnh.
+- OCR API Lab vẫn giữ các công cụ kéo bốn góc, preset và so sánh ảnh để phục vụ thử nghiệm nâng cao.
 - Mỗi ảnh có trạng thái OCR; nút nhận dạng gọi API và tự khớp kết quả với danh mục sản phẩm.
 - Khớp sản phẩm và đối soát chạy tự động ở nền; kết quả chắc chắn được điền thẳng,
   còn lỗi hoặc dữ liệu thiếu được đánh dấu ngay trên dòng tương ứng.

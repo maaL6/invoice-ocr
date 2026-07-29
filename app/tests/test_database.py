@@ -356,6 +356,7 @@ class InvoiceImageOcrMigrationTest(unittest.TestCase):
                 "raw_response",
                 "updated_at",
                 "source_edit_version",
+                "source_ocr_input_fingerprint",
             },
             columns,
         )
@@ -369,6 +370,7 @@ class InvoiceImageOcrMigrationTest(unittest.TestCase):
             original_json='{"status": "success"}',
             raw_response="phản hồi thô",
             source_edit_version=3,
+            source_ocr_input_fingerprint="fingerprint-3",
         )
         loaded = self.repository.get_image_ocr_payload(image.id)
 
@@ -378,6 +380,7 @@ class InvoiceImageOcrMigrationTest(unittest.TestCase):
         self.assertEqual("phản hồi thô", loaded.raw_response)  # type: ignore[union-attr]
         self.assertEqual(saved.updated_at, loaded.updated_at)  # type: ignore[union-attr]
         self.assertEqual(3, loaded.source_edit_version)  # type: ignore[union-attr]
+        self.assertEqual("fingerprint-3", loaded.source_ocr_input_fingerprint)  # type: ignore[union-attr]
 
         self.repository.save_image_ocr_payload(image.id, original_json='{"status": "review"}')
         reloaded = self.repository.get_image_ocr_payload(image.id)
