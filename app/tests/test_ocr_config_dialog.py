@@ -179,12 +179,14 @@ class OcrConfigDialogTest(unittest.TestCase):
             ),
             api_keys=("saved-key", "saved-key-2"),
             parallelism=2,
+            key_limit=1,
         )
         dialog = self._dialog(current=current)
 
         self.assertEqual("gemini-custom", dialog.model.currentText())
         self.assertEqual("saved-key\nsaved-key-2", dialog.api_key.text())
         self.assertEqual(2, dialog.parallelism.value())
+        self.assertEqual(1, dialog.key_limit.value())
         self.assertEqual(45, dialog.timeout_seconds.value())
         self._click_save(dialog)
 
@@ -193,6 +195,29 @@ class OcrConfigDialogTest(unittest.TestCase):
         self.assertEqual(DEFAULT_TABLE_PROMPT, result.profile.prompt_text)
         self.assertEqual("saved-key", result.api_key)
         self.assertEqual(("saved-key", "saved-key-2"), result.api_keys)
+
+    def test_disabled_key_is_shown_with_star_and_can_be_reenabled(self) -> None:
+        preset = next(
+            profile
+            for profile in built_in_profiles()
+            if profile.request_mode == "google_gemini"
+        )
+        current = OcrRunConfig(
+            profile=preset,
+            api_keys=("bad-key", "good-key"),
+            disabled_api_keys=("bad-key",),
+            key_limit=1,
+        )
+        dialog = self._dialog(current=current)
+
+        self.assertEqual("* bad-key\ngood-key", dialog.api_key.text())
+        dialog.api_key.setText("bad-key\ngood-key")
+        self._click_save(dialog)
+
+        result = dialog.result_config()
+        assert result is not None
+        self.assertEqual((), result.disabled_api_keys)
+        self.assertEqual(("bad-key", "good-key"), result.active_api_keys)
 
 
 class OcrSettingsStoreTest(unittest.TestCase):
@@ -221,9 +246,11 @@ class OcrSettingsStoreTest(unittest.TestCase):
             decoded = json.loads(path.read_text(encoding="utf-8"))
             loaded = store.load()
 
-            self.assertEqual(2, decoded["version"])
+            self.assertEqual(3, decoded["version"])
             self.assertEqual(["secret-key", "second-key"], decoded["api_keys"])
             self.assertEqual(2, decoded["parallelism"])
+            self.assertEqual(5, decoded["key_limit"])
+            self.assertEqual([], decoded["disabled_api_keys"])
             self.assertEqual("", credential.value)
             self.assertEqual(config, loaded)
 

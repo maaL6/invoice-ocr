@@ -67,7 +67,8 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.api_key.setPlaceholderText("Mỗi dòng một API key")
         self.api_key.setMaximumHeight(104)
         self.key_hint = QLabel(
-            "Mỗi dòng một API key. Các key được lưu trực tiếp trong file JSON cấu hình."
+            "Mỗi dòng một API key, lưu trực tiếp trong file JSON. "
+            "Key có dấu * ở đầu đã bị loại; xóa dấu * để bật lại."
         )
         self.key_hint.setObjectName("mutedText")
         self.key_hint.setWordWrap(True)
@@ -108,7 +109,21 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.parallelism = QSpinBox()
         self.parallelism.setRange(1, 32)
         self.parallelism.setValue(3)
-        self.parallelism.setSuffix(" ảnh cùng lúc")
+        self.parallelism.setSuffix(" ảnh")
+
+        self.key_limit = QSpinBox()
+        self.key_limit.setRange(1, 9999)
+        self.key_limit.setValue(5)
+        self.key_limit.setSuffix(" key")
+
+        parallel_row = QWidget()
+        parallel_layout = QHBoxLayout(parallel_row)
+        parallel_layout.setContentsMargins(0, 0, 0, 0)
+        parallel_layout.setSpacing(8)
+        parallel_layout.addWidget(self.parallelism)
+        parallel_layout.addWidget(QLabel("dùng tối đa"))
+        parallel_layout.addWidget(self.key_limit)
+        parallel_layout.addStretch(1)
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -118,7 +133,7 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         form.addRow("API keys", self.api_key)
         form.addRow("", self.key_hint)
         form.addRow("", settings_buttons)
-        form.addRow("Xử lý song song", self.parallelism)
+        form.addRow("Xử lý song song", parallel_row)
         form.addRow("Timeout", self.timeout_seconds)
 
         note = QLabel(
@@ -176,14 +191,27 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.model.setEditText(profile.model)
         self.timeout_seconds.setValue(profile.timeout_seconds)
 
+    def _api_key_entries(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        keys: list[str] = []
+        disabled: set[str] = set()
+        for raw_line in self.api_key.toPlainText().splitlines():
+            line = raw_line.strip()
+            marked_disabled = line.startswith("*")
+            value = line.removeprefix("*").strip()
+            if not value:
+                continue
+            if value not in keys:
+                keys.append(value)
+            if marked_disabled:
+                disabled.add(value)
+            else:
+                disabled.discard(value)
+        return tuple(keys), tuple(value for value in keys if value in disabled)
+
     def _api_keys(self) -> tuple[str, ...]:
-        return tuple(
-            dict.fromkeys(
-                line.strip()
-                for line in self.api_key.toPlainText().splitlines()
-                if line.strip()
-            )
-        )
+        keys, disabled = self._api_key_entries()
+        disabled_set = set(disabled)
+        return tuple(value for value in keys if value not in disabled_set)
 
     def _restore_from(self, current: OcrRunConfig) -> None:
         index = next(
@@ -201,8 +229,15 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.provider_combo.blockSignals(False)
         self.endpoint.setText(current.profile.endpoint)
         self.model.setEditText(current.profile.model)
-        self.api_key.setPlainText("\n".join(current.api_keys))
+        disabled = set(current.disabled_api_keys)
+        self.api_key.setPlainText(
+            "\n".join(
+                f"* {value}" if value in disabled else value
+                for value in current.api_keys
+            )
+        )
         self.parallelism.setValue(current.parallelism)
+        self.key_limit.setValue(current.key_limit)
         self.timeout_seconds.setValue(current.profile.timeout_seconds)
 
     def _drop_background_results(self) -> bool:
@@ -299,6 +334,7 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
 
     def _config_from_form(self) -> OcrRunConfig | None:
         profile = self._profile_for_run()
+        api_keys, disabled_api_keys = self._api_key_entries()
         missing: list[str] = []
         if not profile.endpoint:
             missing.append("endpoint")
@@ -315,8 +351,10 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
             return None
         return OcrRunConfig(
             profile=profile,
-            api_keys=self._api_keys(),
+            api_keys=api_keys,
+            disabled_api_keys=disabled_api_keys,
             parallelism=self.parallelism.value(),
+            key_limit=self.key_limit.value(),
         )
 
     def _import_settings(self) -> None:

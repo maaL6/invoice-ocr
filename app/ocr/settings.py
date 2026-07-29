@@ -20,7 +20,9 @@ class OcrRunConfig:
 
     profile: ApiProfile
     api_keys: tuple[str, ...]
+    disabled_api_keys: tuple[str, ...]
     parallelism: int
+    key_limit: int
 
     def __init__(
         self,
@@ -28,22 +30,55 @@ class OcrRunConfig:
         api_key: str = "",
         *,
         api_keys: tuple[str, ...] | list[str] = (),
+        disabled_api_keys: tuple[str, ...] | list[str] = (),
         parallelism: int = 3,
+        key_limit: int = 5,
     ) -> None:
         values = list(api_keys)
         if api_key.strip() and not values:
             values.append(api_key)
-        normalized = tuple(
-            dict.fromkeys(value.strip() for value in values if value.strip())
-        )
+        disabled_values = {
+            value.strip().removeprefix("*").strip()
+            for value in disabled_api_keys
+            if value.strip().removeprefix("*").strip()
+        }
+        normalized_values: list[str] = []
+        for raw_value in values:
+            value = raw_value.strip()
+            marked_disabled = value.startswith("*")
+            value = value.removeprefix("*").strip()
+            if not value or value in normalized_values:
+                continue
+            normalized_values.append(value)
+            if marked_disabled:
+                disabled_values.add(value)
+        normalized = tuple(normalized_values)
+        disabled = tuple(value for value in normalized if value in disabled_values)
         object.__setattr__(self, "profile", profile)
         object.__setattr__(self, "api_keys", normalized)
+        object.__setattr__(self, "disabled_api_keys", disabled)
         object.__setattr__(self, "parallelism", max(1, min(32, int(parallelism))))
+        object.__setattr__(self, "key_limit", max(1, int(key_limit)))
+
+    @property
+    def active_api_keys(self) -> tuple[str, ...]:
+        disabled = set(self.disabled_api_keys)
+        return tuple(value for value in self.api_keys if value not in disabled)
 
     @property
     def api_key(self) -> str:
         """API key đầu tiên, dành cho luồng nhận diện một ảnh và mã cũ."""
-        return self.api_keys[0] if self.api_keys else ""
+        return self.active_api_keys[0] if self.active_api_keys else ""
+
+    def disable_key(self, api_key: str) -> OcrRunConfig:
+        disabled = tuple(dict.fromkeys((*self.disabled_api_keys, api_key.strip())))
+        return OcrRunConfig(
+            profile=self.profile,
+            api_keys=self.api_keys,
+            disabled_api_keys=disabled,
+            parallelism=self.parallelism,
+            key_limit=self.key_limit,
+        )
 
 
 class CredentialStore(Protocol):
@@ -164,8 +199,15 @@ class OcrSettingsStore:
             api_keys = tuple(str(value).strip() for value in keys_value if str(value).strip())
         else:
             api_keys = ()
+        disabled_value = decoded.get("disabled_api_keys", [])
+        if isinstance(disabled_value, list):
+            disabled_api_keys = tuple(
+                str(value).strip() for value in disabled_value if str(value).strip()
+            )
+        else:
+            disabled_api_keys = ()
         # Migration file version 1: key chưa nằm trong JSON mà ở Credential
-        # Manager. Sau lần Save kế tiếp cấu hình sẽ được ghi theo version 2.
+        # Manager. Sau lần Save kế tiếp cấu hình sẽ được ghi theo version hiện tại.
         if not api_keys and credential_store is not None:
             legacy_key = credential_store.read().strip()
             api_keys = (legacy_key,) if legacy_key else ()
@@ -173,10 +215,16 @@ class OcrSettingsStore:
             parallelism = int(decoded.get("parallelism", 3))
         except (TypeError, ValueError):
             parallelism = 3
+        try:
+            key_limit = int(decoded.get("key_limit", parallelism))
+        except (TypeError, ValueError):
+            key_limit = parallelism
         return OcrRunConfig(
             profile=profile,
             api_keys=api_keys,
+            disabled_api_keys=disabled_api_keys,
             parallelism=parallelism,
+            key_limit=key_limit,
         )
 
     def save(self, config: OcrRunConfig) -> None:
@@ -185,10 +233,12 @@ class OcrSettingsStore:
         temporary.write_text(
             json.dumps(
                 {
-                    "version": 2,
+                    "version": 3,
                     "profile": config.profile.to_dict(),
                     "parallelism": config.parallelism,
+                    "key_limit": config.key_limit,
                     "api_keys": list(config.api_keys),
+                    "disabled_api_keys": list(config.disabled_api_keys),
                 },
                 ensure_ascii=False,
                 indent=2,

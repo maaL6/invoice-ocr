@@ -35,6 +35,7 @@ class _FakeOcrApiClient:
 
     result: OcrRunResult | None = None
     error: str | None = None
+    errors_by_key: dict[str, str] = {}
     calls: list[dict[str, object]] = []
     gate: threading.Event | None = None
     lock = threading.Lock()
@@ -68,6 +69,8 @@ class _FakeOcrApiClient:
         try:
             if cls.gate is not None:
                 cls.gate.wait(timeout=5)
+            if api_key in cls.errors_by_key:
+                raise OcrApiError(cls.errors_by_key[api_key])
             if cls.error:
                 raise OcrApiError(cls.error)
             if cls.result is None:
@@ -101,6 +104,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
 
         _FakeOcrApiClient.result = None
         _FakeOcrApiClient.error = None
+        _FakeOcrApiClient.errors_by_key = {}
         _FakeOcrApiClient.calls = []
         _FakeOcrApiClient.gate = None
         _FakeOcrApiClient.active = 0
@@ -273,6 +277,92 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertFalse(self.window._ocr_pending)
         self.assertTrue(self.window.image_viewer.ocr_all_button.isEnabled())
         self.assertIn("4/4 ảnh", self.window.statusBar().currentMessage())
+
+    def test_recognize_all_limits_active_keys_and_uses_reserve_after_failure(
+        self,
+    ) -> None:
+        self.window._create_invoice()
+        sources: list[Path] = []
+        for index in range(2):
+            source = self.data_dir / f"reserve-{index}.png"
+            image = QImage(64, 48, QImage.Format.Format_RGB32)
+            image.fill(0xFF336699 + index)
+            self.assertTrue(image.save(str(source)))
+            sources.append(source)
+        self.window._import_images(sources)
+        self._wait_for_background()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=("bad-key", "reserve-key", "unused-key"),
+            parallelism=2,
+            key_limit=1,
+        )
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_key = {"bad-key": "API trả HTTP 401"}
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        self.assertEqual(
+            ["bad-key", "reserve-key", "reserve-key"],
+            [str(call["api_key"]) for call in _FakeOcrApiClient.calls],
+        )
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual(("bad-key",), config.disabled_api_keys)
+        self.assertEqual(("reserve-key", "unused-key"), config.active_api_keys)
+        persisted = self.window.ocr_settings_store.load()
+        assert persisted is not None
+        self.assertEqual(("bad-key",), persisted.disabled_api_keys)
+        self.assertEqual(2, self.window._bulk_ocr_success)
+        self.assertIn("key loại 1", self.window.statusBar().currentMessage())
+
+    def test_recognize_all_never_uses_more_than_configured_key_limit(self) -> None:
+        self.window._create_invoice()
+        sources: list[Path] = []
+        for index in range(4):
+            source = self.data_dir / f"limited-{index}.png"
+            image = QImage(64, 48, QImage.Format.Format_RGB32)
+            image.fill(0xFF5588AA + index)
+            self.assertTrue(image.save(str(source)))
+            sources.append(source)
+        self.window._import_images(sources)
+        self._wait_for_background()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=("key-1", "key-2", "key-3", "key-4"),
+            parallelism=4,
+            key_limit=2,
+        )
+        _FakeOcrApiClient.result = self._success_result()
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+
+        self.window._request_all_ocr()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if _FakeOcrApiClient.max_active >= 2:
+                break
+            time.sleep(0.01)
+
+        self.assertEqual(2, _FakeOcrApiClient.max_active)
+        self.assertEqual(
+            {"key-1", "key-2"},
+            {str(call["api_key"]) for call in _FakeOcrApiClient.calls},
+        )
+        gate.set()
+        self._wait_for_background()
+        self.assertEqual(
+            {"key-1", "key-2"},
+            {str(call["api_key"]) for call in _FakeOcrApiClient.calls},
+        )
 
     def test_recognize_all_does_not_overwrite_manual_rows(self) -> None:
         image = self._prepare_invoice_with_image()
