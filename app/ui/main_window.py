@@ -2058,22 +2058,26 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self._bulk_ocr_keys = (*self._bulk_ocr_keys, key)
             return
 
+    def _persist_disabled_ocr_key(self, api_key: str) -> str:
+        config = self._ocr_config
+        if config is None:
+            return ""
+        updated = config.disable_key(api_key)
+        self._ocr_config = updated
+        try:
+            self.ocr_settings_store.save(updated)
+        except Exception as error:
+            return f"Không thể lưu trạng thái key lỗi: {error}"
+        return ""
+
     def _disable_bulk_ocr_key(self, api_key: str, _message: str) -> None:
         if api_key in self._bulk_ocr_disabled_keys:
             return
         self._bulk_ocr_disabled_keys.add(api_key)
         self._promote_bulk_ocr_reserve_key()
-        config = self._ocr_config
-        if config is None:
-            return
-        updated = config.disable_key(api_key)
-        self._ocr_config = updated
-        try:
-            self.ocr_settings_store.save(updated)
-        except OSError as error:
-            self._bulk_ocr_errors.append(
-                f"Không thể lưu trạng thái key lỗi: {error}"
-            )
+        save_error = self._persist_disabled_ocr_key(api_key)
+        if save_error:
+            self._bulk_ocr_errors.append(save_error)
 
     def _finalize_bulk_ocr_error(
         self, entry: _BulkOcrQueueEntry, message: str
@@ -2346,7 +2350,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         )
         self.statusBar().showMessage(
             f"Đã xong {self._bulk_ocr_done}/{self._bulk_ocr_total}"
-            f" • đang chạy {running} • key dùng {active_keys}"
+            f" • đang chạy {running} • key hoạt động {active_keys}"
             f" • key loại {len(self._bulk_ocr_disabled_keys)} • lỗi {errors}"
         )
 
@@ -2370,12 +2374,26 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             8000,
         )
 
-    def _run_ocr(self, image: InvoiceImage, config: OcrRunConfig) -> None:
+    def _run_ocr(
+        self,
+        image: InvoiceImage,
+        config: OcrRunConfig,
+        attempted_keys: set[str] | None = None,
+    ) -> None:
         """Gửi ảnh lên API OCR ở luồng nền; capture image/invoice tại thời điểm bấm."""
         invoice_id = image.invoice_id
         source_edit_version = image.edit_version
         profile = config.profile
-        api_key = config.api_key
+        attempted = set(attempted_keys or ())
+        api_key = next(
+            (key for key in config.active_api_keys if key not in attempted), ""
+        )
+        if not api_key:
+            message = "Không còn API key khả dụng để nhận diện ảnh này."
+            self._update_image_ocr_state(image.id, "error", message=message)
+            QMessageBox.warning(self, "Không thể nhận diện", message)
+            return
+        attempted.add(api_key)
         self._set_ocr_running(True, image.id)
         self._update_image_ocr_state(image.id, "processing")
         self.statusBar().showMessage(
@@ -2383,16 +2401,23 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         )
 
         def work() -> object:
-            prepared = self.image_service.prepare_ocr_input(image)
-            result = OcrApiClient().run(
-                profile,
-                prepared.path.read_bytes(),
-                api_key=api_key,
-                filename=prepared.path.name,
-                mime_type="image/jpeg",
-                prompt=profile.prompt_text,
-            )
-            return prepared, result
+            try:
+                prepared = self.image_service.prepare_ocr_input(image)
+                image_bytes = prepared.path.read_bytes()
+            except Exception as error:
+                return _BulkOcrWorkResult(image_error=str(error))
+            try:
+                result = OcrApiClient().run(
+                    profile,
+                    image_bytes,
+                    api_key=api_key,
+                    filename=prepared.path.name,
+                    mime_type="image/jpeg",
+                    prompt=profile.prompt_text,
+                )
+            except Exception as error:
+                return _BulkOcrWorkResult(api_error=str(error))
+            return _BulkOcrWorkResult(prepared=prepared, result=result)
 
         def succeeded(result: object) -> None:
             self._set_ocr_running(False)
@@ -2418,17 +2443,42 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                     6000,
                 )
                 return
-            if (
-                not isinstance(result, tuple)
-                or len(result) != 2
-                or not isinstance(result[0], PreparedOcrImage)
-                or not isinstance(result[1], OcrRunResult)
-            ):
-                message = "Kết quả OCR trả về không hợp lệ."
+            if not isinstance(result, _BulkOcrWorkResult):
+                message = "Kết quả API không hợp lệ."
+                self._persist_disabled_ocr_key(api_key)
+                if self._retry_single_ocr(current_image, attempted, message):
+                    return
                 self._update_image_ocr_state(image.id, "error", message=message)
                 QMessageBox.warning(self, "Không thể nhận diện", message)
                 return
-            prepared, ocr_result = result
+            if result.image_error:
+                message = result.image_error[:OCR_MESSAGE_LIMIT] or "Lỗi xử lý ảnh."
+                self._update_image_ocr_state(image.id, "error", message=message)
+                QMessageBox.warning(self, "Không thể nhận diện", message)
+                return
+            if result.api_error:
+                message = result.api_error[:OCR_MESSAGE_LIMIT] or "Lỗi API không xác định."
+                save_error = self._persist_disabled_ocr_key(api_key)
+                if self._retry_single_ocr(current_image, attempted, message):
+                    return
+                if save_error:
+                    message = f"{message}\n{save_error}"
+                self._update_image_ocr_state(
+                    image.id, "error", message=message[:OCR_MESSAGE_LIMIT]
+                )
+                QMessageBox.warning(self, "Không thể nhận diện", message)
+                return
+            if not isinstance(result.prepared, PreparedOcrImage) or not isinstance(
+                result.result, OcrRunResult
+            ):
+                message = "Kết quả API không hợp lệ."
+                self._persist_disabled_ocr_key(api_key)
+                if self._retry_single_ocr(current_image, attempted, message):
+                    return
+                self._update_image_ocr_state(image.id, "error", message=message)
+                QMessageBox.warning(self, "Không thể nhận diện", message)
+                return
+            prepared, ocr_result = result.prepared, result.result
             if current_image.ocr_input_fingerprint != prepared.image.ocr_input_fingerprint:
                 self._update_image_ocr_state(image.id, "pending")
                 return
@@ -2439,6 +2489,13 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 source_edit_version=source_edit_version,
                 source_ocr_input_fingerprint=prepared.image.ocr_input_fingerprint,
             )
+            if ocr_result.canonical.status == "error" or not ocr_result.canonical.rows:
+                message = (
+                    "; ".join(ocr_result.canonical.warnings)
+                    or "OCR không nhận dạng được dòng dữ liệu nào."
+                )
+                if self._retry_single_ocr(current_image, attempted, message):
+                    return
             self._handle_ocr_result(prepared.image, invoice_id, ocr_result.canonical)
 
         def failed(message: str) -> None:
@@ -2459,10 +2516,37 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 )
                 return
             summary = message.strip()[:OCR_MESSAGE_LIMIT] or "Lỗi không xác định."
+            save_error = self._persist_disabled_ocr_key(api_key)
+            if self._retry_single_ocr(current_image, attempted, summary):
+                return
+            if save_error:
+                summary = f"{summary}\n{save_error}"
             self._update_image_ocr_state(image.id, "error", message=summary)
             QMessageBox.warning(self, "Không thể nhận diện", summary)
 
         self._start_background(work, succeeded, failed)
+
+    def _retry_single_ocr(
+        self,
+        image: InvoiceImage,
+        attempted_keys: set[str],
+        message: str,
+    ) -> bool:
+        config = self._ocr_config
+        if config is None or not any(
+            key not in attempted_keys for key in config.active_api_keys
+        ):
+            return False
+        self._update_image_ocr_state(
+            image.id,
+            "processing",
+            message="Đang thử lại bằng API key khác.",
+        )
+        self.statusBar().showMessage(
+            f"{message[:120]} • đang thử key khác cho “{image.original_name}”…"
+        )
+        self._run_ocr(image, config, attempted_keys)
+        return True
 
     def _apply_saved_ocr_payload(
         self, image: InvoiceImage, payload: InvoiceImageOcrPayload

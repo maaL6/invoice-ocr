@@ -364,6 +364,123 @@ class ProfileOcrFlowTest(unittest.TestCase):
             {str(call["api_key"]) for call in _FakeOcrApiClient.calls},
         )
 
+    def test_multiple_failed_keys_are_replaced_without_losing_images(self) -> None:
+        self.window._create_invoice()
+        sources: list[Path] = []
+        for index in range(4):
+            source = self.data_dir / f"multi-failure-{index}.png"
+            image = QImage(64, 48, QImage.Format.Format_RGB32)
+            image.fill(0xFF774499 + index)
+            self.assertTrue(image.save(str(source)))
+            sources.append(source)
+        self.window._import_images(sources)
+        self._wait_for_background()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=("bad-1", "bad-2", "good-1", "good-2"),
+            parallelism=2,
+            key_limit=2,
+        )
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_key = {
+            "bad-1": "API trả HTTP 401",
+            "bad-2": "API trả HTTP 500",
+        }
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        called_keys = [str(call["api_key"]) for call in _FakeOcrApiClient.calls]
+        self.assertEqual(1, called_keys.count("bad-1"))
+        self.assertEqual(1, called_keys.count("bad-2"))
+        self.assertEqual(4, called_keys.count("good-1") + called_keys.count("good-2"))
+        self.assertEqual(4, self.window._bulk_ocr_success)
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual(("bad-1", "bad-2"), config.disabled_api_keys)
+
+    def test_all_failed_keys_terminate_every_queued_image(self) -> None:
+        self.window._create_invoice()
+        sources: list[Path] = []
+        for index in range(5):
+            source = self.data_dir / f"all-failed-{index}.png"
+            image = QImage(64, 48, QImage.Format.Format_RGB32)
+            image.fill(0xFF995533 + index)
+            self.assertTrue(image.save(str(source)))
+            sources.append(source)
+        self.window._import_images(sources)
+        self._wait_for_background()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        keys = ("bad-1", "bad-2", "bad-3")
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=keys,
+            parallelism=2,
+            key_limit=2,
+        )
+        _FakeOcrApiClient.errors_by_key = {
+            key: "API không phản hồi" for key in keys
+        }
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        called_keys = [str(call["api_key"]) for call in _FakeOcrApiClient.calls]
+        self.assertEqual(set(keys), set(called_keys))
+        self.assertTrue(all(called_keys.count(key) == 1 for key in keys))
+        self.assertEqual(5, self.window._bulk_ocr_done)
+        self.assertEqual(0, self.window._bulk_ocr_success)
+        self.assertEqual(5, len(self.window._bulk_ocr_errors))
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual(keys, config.disabled_api_keys)
+        images = self.repository.list_images(self.window.current_invoice.id)  # type: ignore[union-attr]
+        self.assertTrue(all(image.ocr_status == "error" for image in images))
+
+    def test_empty_ocr_result_tries_other_active_keys_without_disabling_them(
+        self,
+    ) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=("key-1", "key-2", "reserve-key"),
+            parallelism=1,
+            key_limit=2,
+        )
+        _FakeOcrApiClient.result = OcrRunResult(
+            canonical=OcrTableResult(status="partial", rows=()),
+            exchange=ApiExchange(
+                status_code=200,
+                elapsed_ms=10,
+                response_content_type="application/json",
+                raw_response='{"status": "partial"}',
+                payload={"status": "partial"},
+            ),
+        )
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        self.assertEqual(
+            ["key-1", "key-2"],
+            [str(call["api_key"]) for call in _FakeOcrApiClient.calls],
+        )
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        self.assertEqual(1, self.window._bulk_ocr_done)
+        self.assertEqual(1, len(self.window._bulk_ocr_errors))
+
     def test_recognize_all_does_not_overwrite_manual_rows(self) -> None:
         image = self._prepare_invoice_with_image()
         self.window._ocr_config = self._config()
@@ -556,6 +673,35 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
         self.assertEqual([], self.window.editor.invoice_items())
         self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
+
+    def test_single_recognition_disables_failed_key_and_retries_next_key(
+        self,
+    ) -> None:
+        image = self._prepare_invoice_with_image()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=("bad-key", "good-key"),
+        )
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_key = {"bad-key": "API trả HTTP 401"}
+
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        self.assertEqual(
+            ["bad-key", "good-key"],
+            [str(call["api_key"]) for call in _FakeOcrApiClient.calls],
+        )
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual(("bad-key",), config.disabled_api_keys)
+        self.assertIsNotNone(self.repository.get_image_ocr_payload(image.id))
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
 
     def test_saved_payload_is_reused_without_calling_api(self) -> None:
         image = self._prepare_invoice_with_image()

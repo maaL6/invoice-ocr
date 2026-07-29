@@ -161,6 +161,7 @@ class OcrConfigDialogTest(unittest.TestCase):
         self.assertTrue(warning.called)
         self.assertIn("HTTP 401", warning.call_args.args[2])
         self.assertTrue(dialog.test_connection_button.isEnabled())
+        self.assertEqual("* bad-key", dialog.api_key.text())
 
     def test_result_uses_fixed_prompt_and_restores_saved_config(self) -> None:
         preset = next(

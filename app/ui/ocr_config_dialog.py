@@ -68,7 +68,8 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.api_key.setMaximumHeight(104)
         self.key_hint = QLabel(
             "Mỗi dòng một API key, lưu trực tiếp trong file JSON. "
-            "Key có dấu * ở đầu đã bị loại; xóa dấu * để bật lại."
+            "Key có dấu * ở đầu đã bị loại; xóa dấu * để bật lại. "
+            "Khi một key trong nhóm lỗi, key dự phòng kế tiếp sẽ thế chỗ."
         )
         self.key_hint.setObjectName("mutedText")
         self.key_hint.setWordWrap(True)
@@ -121,7 +122,7 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         parallel_layout.setContentsMargins(0, 0, 0, 0)
         parallel_layout.setSpacing(8)
         parallel_layout.addWidget(self.parallelism)
-        parallel_layout.addWidget(QLabel("dùng tối đa"))
+        parallel_layout.addWidget(QLabel("với nhóm"))
         parallel_layout.addWidget(self.key_limit)
         parallel_layout.addStretch(1)
 
@@ -271,12 +272,12 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
 
         def work() -> object:
             results: list[ModelListResult] = []
-            errors: list[str] = []
+            errors: list[tuple[str, str]] = []
             for index, api_key in enumerate(api_keys, start=1):
                 try:
                     results.append(self.api_client.fetch_models(profile, api_key=api_key))
                 except Exception as error:
-                    errors.append(f"Key {index}: {error}")
+                    errors.append((api_key, f"Key {index}: {error}"))
             return results, errors
 
         def succeeded(result: object) -> None:
@@ -292,12 +293,23 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
                 )
                 return
             results, errors = result
+            if errors:
+                all_keys, already_disabled = self._api_key_entries()
+                disabled = set(already_disabled)
+                disabled.update(str(value[0]) for value in errors)
+                self.api_key.setPlainText(
+                    "\n".join(
+                        f"* {value}" if value in disabled else value
+                        for value in all_keys
+                    )
+                )
+            error_messages = [str(value[1]) for value in errors]
             valid_results = [item for item in results if isinstance(item, ModelListResult)]
             if not valid_results:
                 QMessageBox.warning(
                     self,
                     "Không thể kiểm tra kết nối",
-                    "\n".join(str(value) for value in errors[:8])
+                    "\n".join(error_messages[:8])
                     or "Không API key nào trả danh sách model hợp lệ.",
                 )
                 return
