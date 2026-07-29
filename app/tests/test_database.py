@@ -33,6 +33,32 @@ class InvoiceRepositoryTest(unittest.TestCase):
         self.assertEqual("Công ty A", loaded.seller)
         self.assertEqual(saved.updated_at, loaded.updated_at)
 
+    def test_unnamed_invoices_receive_numbered_default_names(self) -> None:
+        first = self.repository.create()
+        second = self.repository.create()
+
+        self.assertEqual("Hồ sơ chưa có tên (1)", first.document_number)
+        self.assertEqual("Hồ sơ chưa có tên (2)", second.document_number)
+
+    def test_legacy_blank_name_is_backfilled_and_can_be_renamed(self) -> None:
+        invoice = self.repository.create()
+        with self.repository.database.connect() as connection:
+            connection.execute(
+                "UPDATE invoices SET document_number = '' WHERE id = ?",
+                (invoice.id,),
+            )
+
+        self.assertEqual(1, self.repository.ensure_default_invoice_names())
+        backfilled = self.repository.get(invoice.id)
+        assert backfilled is not None
+        self.assertEqual("Hồ sơ chưa có tên (1)", backfilled.document_number)
+
+        renamed = self.repository.rename_invoice(invoice.id, "Phiếu xuất tháng 7")
+        self.assertEqual("Phiếu xuất tháng 7", renamed.document_number)
+        self.assertEqual(
+            "Phiếu xuất tháng 7", self.repository.get(invoice.id).document_number  # type: ignore[union-attr]
+        )
+
         self.assertTrue(self.repository.delete(invoice.id))
         self.assertIsNone(self.repository.get(invoice.id))
 

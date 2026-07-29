@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import asdict
 from uuid import uuid4
 
@@ -14,13 +15,17 @@ from app.domain.invoice import (
 
 
 class InvoiceRepository:
+    DEFAULT_INVOICE_NAME = "Hồ sơ chưa có tên"
+
     def __init__(self, database: Database) -> None:
         self.database = database
 
     def create(self, invoice: Invoice | None = None) -> Invoice:
         invoice = invoice or Invoice.new()
-        values = asdict(invoice)
         with self.database.connect() as connection:
+            if not invoice.document_number.strip():
+                invoice.document_number = self._next_default_invoice_name(connection)
+            values = asdict(invoice)
             connection.execute(
                 """
                 INSERT INTO invoices (
@@ -40,6 +45,89 @@ class InvoiceRepository:
                 (invoice.id, invoice.created_at),
             )
         return invoice
+
+    @classmethod
+    def _default_invoice_name_numbers(
+        cls, connection: sqlite3.Connection
+    ) -> set[int]:
+        prefix = f"{cls.DEFAULT_INVOICE_NAME} ("
+        result: set[int] = set()
+        for row in connection.execute("SELECT document_number FROM invoices"):
+            name = str(row[0]).strip()
+            if not name.startswith(prefix) or not name.endswith(")"):
+                continue
+            suffix = name[len(prefix) : -1]
+            if suffix.isdigit() and int(suffix) > 0:
+                result.add(int(suffix))
+        return result
+
+    @classmethod
+    def _next_default_invoice_name(
+        cls,
+        connection: sqlite3.Connection,
+        used_numbers: set[int] | None = None,
+    ) -> str:
+        used = (
+            used_numbers
+            if used_numbers is not None
+            else cls._default_invoice_name_numbers(connection)
+        )
+        number = 1
+        while number in used:
+            number += 1
+        used.add(number)
+        return f"{cls.DEFAULT_INVOICE_NAME} ({number})"
+
+    def ensure_default_invoice_names(self) -> int:
+        """Gán tên duy nhất cho hồ sơ cũ còn để trống."""
+        updated = 0
+        with self.database.connect() as connection:
+            used = self._default_invoice_name_numbers(connection)
+            rows = connection.execute(
+                """
+                SELECT id FROM invoices
+                WHERE TRIM(document_number) = ''
+                ORDER BY created_at, id
+                """
+            ).fetchall()
+            for row in rows:
+                name = self._next_default_invoice_name(connection, used)
+                connection.execute(
+                    "UPDATE invoices SET document_number = ? WHERE id = ?",
+                    (name, str(row[0])),
+                )
+                updated += 1
+        return updated
+
+    def rename_invoice(self, invoice_id: str, document_number: str) -> Invoice:
+        name = document_number.strip()
+        if not name:
+            raise ValueError("Tên hồ sơ không được để trống.")
+        now = utc_now()
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE invoices
+                SET document_number = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (name, now, invoice_id),
+            )
+            if cursor.rowcount != 1:
+                raise LookupError(f"Không tìm thấy hồ sơ {invoice_id}")
+            connection.execute(
+                """
+                INSERT INTO edit_history(invoice_id, action, created_at)
+                VALUES (?, 'renamed', ?)
+                """,
+                (invoice_id, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM invoices WHERE id = ?", (invoice_id,)
+            ).fetchone()
+        if row is None:
+            raise LookupError(f"Không tìm thấy hồ sơ {invoice_id}")
+        return self._invoice_from_row(row)
 
     def get(self, invoice_id: str) -> Invoice | None:
         with self.database.connect() as connection:

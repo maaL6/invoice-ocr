@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -190,6 +191,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.invoice_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.invoice_list.setWordWrap(True)
         self.invoice_list.currentItemChanged.connect(self._invoice_selected)
+        self.invoice_list.itemDoubleClicked.connect(self._rename_invoice_from_list)
 
         self.image_list = QListWidget()
         self.image_list.setObjectName("imageList")
@@ -289,6 +291,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.repository.reset_stale_ocr_processing(
             message="Nhận diện bị gián đoạn ở phiên trước; hãy chạy lại."
         )
+        self.repository.ensure_default_invoice_names()
         self._refresh_invoice_list()
 
     def _build_sidebar(self) -> QFrame:
@@ -702,7 +705,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             "completed": "Đã hoàn tất",
         }
         for invoice in self.repository.list_all():
-            title = invoice.document_number or f"Hồ sơ {invoice.created_at[8:10]}/{invoice.created_at[5:7]}"
+            title = (
+                invoice.document_number.strip()
+                or InvoiceRepository.DEFAULT_INVOICE_NAME
+            )
             secondary = invoice.seller or invoice.document_type
             item = QListWidgetItem(f"{title}\n{secondary}  •  {status_labels.get(invoice.status, invoice.status)}")
             item.setData(Qt.ItemDataRole.UserRole, invoice.id)
@@ -715,6 +721,52 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._changing_selection = False
         if self.invoice_list.count() == 0:
             self._clear_workspace()
+
+    def _rename_invoice_from_list(self, item: QListWidgetItem) -> None:
+        invoice_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        invoice = self.repository.get(invoice_id)
+        if invoice is None:
+            QMessageBox.warning(self, "Không tìm thấy", "Hồ sơ này không còn tồn tại.")
+            self._refresh_invoice_list(
+                self.current_invoice.id if self.current_invoice is not None else None
+            )
+            return
+        name, accepted = QInputDialog.getText(
+            self,
+            "Đổi tên hồ sơ",
+            "Tên hồ sơ:",
+            QLineEdit.EchoMode.Normal,
+            invoice.document_number,
+        )
+        if not accepted:
+            return
+        name = name.strip()
+        if not name:
+            QMessageBox.warning(
+                self,
+                "Tên hồ sơ không hợp lệ",
+                "Tên hồ sơ không được để trống.",
+            )
+            return
+        try:
+            renamed = self.repository.rename_invoice(invoice.id, name)
+        except Exception as error:
+            QMessageBox.critical(self, "Không thể đổi tên hồ sơ", str(error))
+            return
+
+        if self.current_invoice is not None and self.current_invoice.id == renamed.id:
+            self.current_invoice = replace(
+                self.current_invoice,
+                document_number=renamed.document_number,
+                updated_at=renamed.updated_at,
+            )
+            self.invoice_info.set_document_number(renamed.document_number)
+            self._update_window_title()
+        selected_id = (
+            self.current_invoice.id if self.current_invoice is not None else renamed.id
+        )
+        self._refresh_invoice_list(selected_id)
+        self.statusBar().showMessage(f"Đã đổi tên hồ sơ thành “{name}”", 3500)
 
     def _refresh_images(
         self,
@@ -1499,9 +1551,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             invoice = self.repository.get(invoice_id)
             if invoice is None:
                 continue
-            if not invoice.document_number.strip():
-                invalid.append("Một hồ sơ chưa có Tên hồ sơ")
-                continue
+            export_name = (
+                invoice.document_number.strip()
+                or InvoiceRepository.DEFAULT_INVOICE_NAME
+            )
             missing = [
                 label
                 for label, value in (
@@ -1513,14 +1566,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             ]
             if missing:
                 invalid.append(
-                    f"{invoice.document_number}: thiếu {', '.join(missing)}"
+                    f"{export_name}: thiếu {', '.join(missing)}"
                 )
                 continue
             rows = self._export_rows_for_invoice(invoice)
             if not rows:
-                invalid.append(f"{invoice.document_number}: bảng sản phẩm trống")
+                invalid.append(f"{export_name}: bảng sản phẩm trống")
                 continue
-            safe_name = re.sub(r'[<>:"/\\|?*]+', "_", invoice.document_number).strip(" .")
+            safe_name = re.sub(r'[<>:"/\\|?*]+', "_", export_name).strip(" .")
             output_path = next_available_export_path(
                 output_dir / f"{safe_name or 'ho_so'}.xlsx"
             )

@@ -163,6 +163,16 @@ class InvoiceEditor(QFrame):
             notes="",
         )
 
+    def set_document_number(self, value: str) -> None:
+        """Đồng bộ tên hồ sơ mà không làm mất các trường đang nhập dở."""
+        self._loading = True
+        try:
+            if self._invoice is not None:
+                self._invoice = replace(self._invoice, document_number=value)
+            self.document_number.setText(value)
+        finally:
+            self._loading = False
+
     def get_metadata(self) -> dict[str, str]:
         return {
             "company_name": self.seller.text().strip(),

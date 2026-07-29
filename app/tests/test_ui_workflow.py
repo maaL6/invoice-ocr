@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtGui import QImage, QKeySequence  # noqa: E402
 from PySide6.QtCore import QDate, QItemSelection, QItemSelectionModel, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
 
 from app.database.connection import Database  # noqa: E402
 from app.database.repositories import InvoiceRepository  # noqa: E402
@@ -81,6 +81,95 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertTrue(self.window.dirty)
         self.assertEqual(1, self.window.image_list.count())
         self.assertEqual("HD-CHUA-LUU", self.window.invoice_info.document_number.text())
+
+    def test_double_clicking_profile_name_renames_it_without_losing_form_data(self) -> None:
+        self.window._create_invoice()
+        invoice_id = self.window.current_invoice.id
+        self.window.invoice_info.seller.setText("Đơn vị đang nhập dở")
+        item = self.window.invoice_list.currentItem()
+        assert item is not None
+
+        with patch(
+            "app.ui.main_window.QInputDialog.getText",
+            return_value=("Phiếu xuất kho tháng 7", True),
+        ):
+            self.window.invoice_list.itemDoubleClicked.emit(item)
+
+        renamed = self.window.repository.get(invoice_id)
+        assert renamed is not None
+        self.assertEqual("Phiếu xuất kho tháng 7", renamed.document_number)
+        self.assertEqual(
+            "Phiếu xuất kho tháng 7",
+            self.window.invoice_info.document_number.text(),
+        )
+        self.assertEqual("Đơn vị đang nhập dở", self.window.invoice_info.seller.text())
+        self.assertIn(
+            "Phiếu xuất kho tháng 7", self.window.invoice_list.currentItem().text()
+        )
+
+    def test_batch_export_allows_a_legacy_blank_profile_name(self) -> None:
+        self.window._create_invoice()
+        invoice = self.window.current_invoice.with_updates(
+            seller="Công ty A",
+            address="Kho A",
+            tax_code="0312345678",
+        )
+        invoice = self.window.repository.save(invoice)
+        self.window.current_invoice = invoice
+        self.window.invoice_info.set_invoice(invoice)
+        self.window.dirty = False
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        image = self.window._selected_image
+        assert image is not None
+        self.window.repository.replace_items(
+            invoice.id,
+            [
+                InvoiceItem(
+                    id="",
+                    invoice_id=invoice.id,
+                    image_id=image.id,
+                    line_number=1,
+                    description="Giấy A4",
+                    actual_quantity="1",
+                )
+            ],
+            image_id=image.id,
+        )
+        with self.window.repository.database.connect() as connection:
+            connection.execute(
+                "UPDATE invoices SET document_number = '' WHERE id = ?",
+                (invoice.id,),
+            )
+
+        class _Selection:
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            def exec(self) -> int:
+                return int(QDialog.DialogCode.Accepted)
+
+            def selected_invoice_ids(self) -> list[str]:
+                return [invoice.id]
+
+        with (
+            patch("app.ui.main_window.ExportSelectionDialog", _Selection),
+            patch(
+                "app.ui.main_window.QFileDialog.getExistingDirectory",
+                return_value=str(self.source_image.parent),
+            ),
+            patch.object(
+                self.window, "_get_template_path", return_value=self.source_image
+            ),
+            patch.object(self.window, "_start_background") as start_background,
+            patch("app.ui.main_window.QMessageBox.warning") as warning,
+        ):
+            self.window._export_current()
+
+        self.assertTrue(start_background.called)
+        self.assertFalse(
+            any(call.args[1] == "Một số hồ sơ chưa thể xuất" for call in warning.call_args_list)
+        )
 
     def test_switching_images_persists_each_table_and_private_metadata(self) -> None:
         self.window._create_invoice()

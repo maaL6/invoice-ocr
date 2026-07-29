@@ -9,6 +9,15 @@ import re
 from app.services.invoice_business_engine import InvoiceAuditResult, decimal_json
 
 
+EXCEL_FILE_FORMATS: dict[str, int] = {
+    ".xlsx": 51,
+    ".xls": 56,
+    ".xlsm": 52,
+    ".xlsb": 50,
+}
+DEFAULT_EXPORT_SUFFIX = ".xlsx"
+
+
 @dataclass(frozen=True, slots=True)
 class InvoiceExportRow:
     document_date: str
@@ -74,8 +83,8 @@ class InvoiceExcelExportService:
             )
         if parse_document_date(export_metadata.created_date) is None:
             raise ValueError("Ngày tạo file phải có định dạng dd.mm.yyyy.")
-        if output.suffix.lower() != ".xlsx":
-            output = output.with_suffix(".xlsx")
+        output = normalize_export_path(output)
+        file_format = EXCEL_FILE_FORMATS[output.suffix.lower()]
         output = next_available_export_path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -94,7 +103,7 @@ class InvoiceExcelExportService:
             excel.Visible = False
             excel.DisplayAlerts = False
             workbook = excel.Workbooks.Open(str(template), 0, True)
-            workbook.SaveAs(str(output), FileFormat=51)
+            workbook.SaveAs(str(output), FileFormat=file_format)
             sheet, header_row = self._find_target_sheet(workbook)
             self._write_export_metadata(sheet, export_metadata)
             subtotal_row, _vat_row, grand_total_row = self._find_summary_rows(
@@ -335,18 +344,35 @@ def export_stt_values(rows: list[InvoiceExportRow]) -> list[str | int | None]:
     return list(range(1, len(rows) + 1))
 
 
-def next_available_export_path(path_value: Path | str) -> Path:
+def normalize_export_path(path_value: Path | str) -> Path:
     path = Path(path_value).expanduser().resolve()
-    if path.suffix.lower() != ".xlsx":
+    suffix = path.suffix.lower()
+    if suffix == ".xlxs":
         path = path.with_suffix(".xlsx")
-    if not path.exists():
+        suffix = ".xlsx"
+    if not suffix:
+        path = path.with_suffix(DEFAULT_EXPORT_SUFFIX)
+        suffix = DEFAULT_EXPORT_SUFFIX
+    if suffix not in EXCEL_FILE_FORMATS:
+        supported = ", ".join(EXCEL_FILE_FORMATS)
+        raise ValueError(f"Định dạng xuất chưa hỗ trợ. Hãy chọn một trong: {supported}.")
+    return path
+
+
+def next_available_export_path(
+    path_value: Path | str,
+    reserved_paths: set[Path] | None = None,
+) -> Path:
+    path = normalize_export_path(path_value)
+    reserved = {candidate.resolve() for candidate in (reserved_paths or set())}
+    if not path.exists() and path not in reserved:
         return path
 
     base_stem = re.sub(r" \(\d+\)$", "", path.stem)
     index = 2
     while True:
         candidate = path.with_name(f"{base_stem} ({index}){path.suffix}")
-        if not candidate.exists():
+        if not candidate.exists() and candidate not in reserved:
             return candidate
         index += 1
 
