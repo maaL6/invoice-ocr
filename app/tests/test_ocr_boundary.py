@@ -8,7 +8,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QToolBar, QWidget  # noqa: E402
 
 from app.database.connection import Database  # noqa: E402
 from app.database.repositories import InvoiceRepository  # noqa: E402
@@ -39,7 +39,7 @@ class MainWindowOcrMenuTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_main_app_has_settings_and_export_only_batch_action(self) -> None:
+    def test_main_app_has_compact_toolbar_and_export_only_batch_action(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             database = Database(root / "invoice.sqlite3")
@@ -52,16 +52,33 @@ class MainWindowOcrMenuTest(unittest.TestCase):
             )
             self.addCleanup(window.deleteLater)
 
-            menu_titles = [
+            toolbar = window.findChild(QToolBar, "mainToolbar")
+            self.assertIsNotNone(toolbar)
+            toolbar_titles = [
                 action.text().replace("&", "")
-                for action in window.menuBar().actions()
+                for action in toolbar.actions()
+                if action.text()
             ]
             action_titles = [
                 action.text().replace("&", "")
                 for action in window.findChildren(type(window.ocr_config_action))
             ]
-            self.assertIn("Cài đặt", menu_titles)
-            self.assertIn("Cấu hình OCR…", action_titles)
+            self.assertIsNone(window.menuWidget())
+            self.assertEqual(
+                [
+                    "Tạo hồ sơ",
+                    "Mở hồ sơ",
+                    "Lưu",
+                    "Xuất Excel hàng loạt…",
+                    "Ẩn thanh bên",
+                    "Xóa hồ sơ",
+                    "Danh mục sản phẩm",
+                    "Cài đặt",
+                ],
+                toolbar_titles,
+            )
+            self.assertIn("Cài đặt", action_titles)
+            self.assertIsNotNone(window.findChild(QWidget, "mainToolbarSpacer"))
             self.assertTrue(hasattr(window, "batch_ocr_action"))
             self.assertIs(window.batch_ocr_action, window.export_action)
             self.assertIn("Xuất Excel hàng loạt…", action_titles)

@@ -254,15 +254,20 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
             self.window.product_repository.product_for_exact_alias("Phôi trắng A4 D")
         )
 
-        # Người dùng chọn/xác nhận lại sản phẩm thì nền vàng được gỡ và alias được học.
+        # Chọn lại sản phẩm chưa đủ; Enter trên dòng mới là thao tác xác nhận.
         self.assertTrue(self.window.editor.model.apply_product(0, product))
+        table = self.window.editor.table
+        table.setCurrentIndex(
+            self.window.editor.model.index(
+                0, self.window.editor.model.column_for_key("description")
+            )
+        )
+        QTest.keyClick(table, Qt.Key.Key_Return)
         self._run_review_sync()
         self.assertIsNone(self._feedback(0)[0])
-        learned = self.window.product_repository.product_for_exact_alias(
-            "Phôi trắng A4 D"
+        self.assertIsNone(
+            self.window.product_repository.product_for_exact_alias("Phôi trắng A4 D")
         )
-        self.assertIsNotNone(learned)
-        self.assertEqual(product.id, learned.id)  # type: ignore[union-attr]
 
     def test_enter_confirms_yellow_product_and_turns_row_white(self) -> None:
         self.window._create_invoice()
@@ -286,10 +291,9 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self._run_review_sync()
 
         self.assertIsNone(self._feedback(0)[0])
-        learned = self.window.product_repository.product_for_exact_alias(
-            "Phôi trắng A4 D"
+        self.assertIsNone(
+            self.window.product_repository.product_for_exact_alias("Phôi trắng A4 D")
         )
-        self.assertIsNotNone(learned)
 
     def test_medium_match_stays_yellow_when_audit_data_is_also_missing(self) -> None:
         self.window._create_invoice()
@@ -375,7 +379,7 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertEqual("Đang tự kiểm tra…", self.window.editor.review_status.text())
         self.assertTrue(self.window._review_timer.isActive())
 
-    def test_editing_ocr_product_fields_learns_alias_when_saved(self) -> None:
+    def test_unconfirmed_ocr_product_fields_do_not_learn_alias_when_saved(self) -> None:
         self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
@@ -403,8 +407,7 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         learned = self.window.product_repository.product_for_exact_alias(
             "OCR-RAW-UNKNOWN-123"
         )
-        self.assertIsNotNone(learned)
-        self.assertEqual(self._product("Giấy A4").id, learned.id)  # type: ignore[union-attr]
+        self.assertIsNone(learned)
 
     def test_quantity_edit_does_not_learn_alias(self) -> None:
         self.window._create_invoice()

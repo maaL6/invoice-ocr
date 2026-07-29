@@ -65,6 +65,7 @@ class RowFeedback:
 class _TableSnapshot:
     items: list[InvoiceItem]
     alias_dirty_item_ids: set[str]
+    confirmed_item_ids: set[str]
     match_review_feedback: dict[str, RowFeedback]
 
 
@@ -76,6 +77,7 @@ class InvoiceTableDraft:
     row_feedback: dict[str, RowFeedback]
     match_review_feedback: dict[str, RowFeedback]
     alias_dirty_item_ids: set[str]
+    confirmed_item_ids: set[str]
     undo_stack: list[_TableSnapshot]
     redo_stack: list[_TableSnapshot]
     review_status: str
@@ -164,6 +166,7 @@ class InvoiceTableModel(QAbstractTableModel):
         # cảnh báo đối soát, trạng thái này phải còn sau lượt chạy nền kế tiếp.
         self._match_review_feedback: dict[str, RowFeedback] = {}
         self._alias_dirty_item_ids: set[str] = set()
+        self._confirmed_item_ids: set[str] = set()
         # Tăng sau mỗi thay đổi dữ liệu/cấu trúc có thể làm kết quả khớp hoặc
         # đối soát đang chạy ở nền trở nên lỗi thời.
         self._revision = 0
@@ -227,6 +230,7 @@ class InvoiceTableModel(QAbstractTableModel):
         if str(getattr(item, column.key)) == text:
             return False
         self._record_before_change()
+        self._confirmed_item_ids.discard(item.id)
         if column.key in {"description", "product_code", "unit"} and item.product_id is not None:
             item.product_id = None
         if (
@@ -342,6 +346,7 @@ class InvoiceTableModel(QAbstractTableModel):
             self._row_feedback.pop(removed.id, None)
             self._match_review_feedback.pop(removed.id, None)
             self._alias_dirty_item_ids.discard(removed.id)
+            self._confirmed_item_ids.discard(removed.id)
             del self._items[row]
         while len(self._items) < self.MINIMUM_ROWS:
             self._items.append(self._blank_item(len(self._items) + 1))
@@ -359,6 +364,7 @@ class InvoiceTableModel(QAbstractTableModel):
         self._row_feedback.clear()
         self._match_review_feedback.clear()
         self._alias_dirty_item_ids.clear()
+        self._confirmed_item_ids.clear()
         minimum = max(self.MINIMUM_ROWS, len(self._items) + 1)
         while len(self._items) < minimum:
             self._items.append(self._blank_item(len(self._items) + 1))
@@ -374,6 +380,7 @@ class InvoiceTableModel(QAbstractTableModel):
         return _TableSnapshot(
             items=[replace(item) for item in snapshot.items],
             alias_dirty_item_ids=set(snapshot.alias_dirty_item_ids),
+            confirmed_item_ids=set(snapshot.confirmed_item_ids),
             match_review_feedback=dict(snapshot.match_review_feedback),
         )
 
@@ -383,6 +390,7 @@ class InvoiceTableModel(QAbstractTableModel):
             row_feedback=dict(self._row_feedback),
             match_review_feedback=dict(self._match_review_feedback),
             alias_dirty_item_ids=set(self._alias_dirty_item_ids),
+            confirmed_item_ids=set(self._confirmed_item_ids),
             undo_stack=[self._copy_snapshot(value) for value in self._undo_stack],
             redo_stack=[self._copy_snapshot(value) for value in self._redo_stack],
             review_status=review_status,
@@ -395,6 +403,7 @@ class InvoiceTableModel(QAbstractTableModel):
         self._row_feedback = dict(draft.row_feedback)
         self._match_review_feedback = dict(draft.match_review_feedback)
         self._alias_dirty_item_ids = set(draft.alias_dirty_item_ids)
+        self._confirmed_item_ids = set(draft.confirmed_item_ids)
         self._undo_stack = [self._copy_snapshot(value) for value in draft.undo_stack]
         self._redo_stack = [self._copy_snapshot(value) for value in draft.redo_stack]
 
@@ -522,6 +531,7 @@ class InvoiceTableModel(QAbstractTableModel):
             return False
         self._record_before_change()
         item = self._items[row]
+        self._confirmed_item_ids.discard(item.id)
         had_feedback = self._combined_feedback(item.id) is not None
         self._row_feedback.pop(item.id, None)
         self._match_review_feedback.pop(item.id, None)
@@ -566,6 +576,29 @@ class InvoiceTableModel(QAbstractTableModel):
         self.content_changed.emit()
         self.product_applied.emit(row, product)
         return True
+
+    def confirm_row(self, row: int) -> bool:
+        if not 0 <= row < len(self._items) or not self._items[row].has_content():
+            return False
+        self._confirmed_item_ids.add(self._items[row].id)
+        return True
+
+    def confirm_all_rows(self) -> bool:
+        content_ids = {item.id for item in self._items if item.has_content()}
+        if not content_ids:
+            return False
+        self._confirmed_item_ids.update(content_ids)
+        return True
+
+    def all_content_rows_confirmed(self) -> bool:
+        content_ids = {item.id for item in self._items if item.has_content()}
+        return bool(content_ids) and content_ids <= self._confirmed_item_ids
+
+    def is_item_confirmed(self, item_id: str) -> bool:
+        return item_id in self._confirmed_item_ids
+
+    def mark_alias_candidate(self, item_id: str) -> None:
+        self._alias_dirty_item_ids.add(item_id)
 
     def item_at(self, row: int) -> InvoiceItem | None:
         if not 0 <= row < len(self._items):
@@ -732,6 +765,7 @@ class InvoiceTableModel(QAbstractTableModel):
         return _TableSnapshot(
             items=[replace(item) for item in self._items],
             alias_dirty_item_ids=set(self._alias_dirty_item_ids),
+            confirmed_item_ids=set(self._confirmed_item_ids),
             match_review_feedback=dict(self._match_review_feedback),
         )
 
@@ -739,6 +773,7 @@ class InvoiceTableModel(QAbstractTableModel):
         self.beginResetModel()
         self._items = [replace(item) for item in snapshot.items]
         self._alias_dirty_item_ids = set(snapshot.alias_dirty_item_ids)
+        self._confirmed_item_ids = set(snapshot.confirmed_item_ids)
         self._match_review_feedback = dict(snapshot.match_review_feedback)
         self._row_feedback.clear()
         self.endResetModel()
@@ -1171,11 +1206,9 @@ class SelectAllDelegate(QStyledItemDelegate):
 
         self.commitData.emit(editor)
         self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
-        if bool(editor.property("confirmRow")) and hasattr(
-            table, "_confirm_product_at_row"
-        ):
+        if bool(editor.property("confirmRow")) and hasattr(table, "confirm_row_at"):
             editor.setProperty("confirmRow", False)
-            table._confirm_product_at_row(current_row)  # type: ignore[attr-defined]
+            table.confirm_row_at(current_row)  # type: ignore[attr-defined]
 
         def activate_target() -> None:
             if wrap:
@@ -1221,6 +1254,8 @@ class SelectAllDelegate(QStyledItemDelegate):
 
 
 class InvoiceTableView(QTableView):
+    row_confirmed = Signal(int)
+
     def __init__(
         self,
         product_repository: ProductRepository | None = None,
@@ -1364,7 +1399,7 @@ class InvoiceTableView(QTableView):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             current = self.currentIndex()
             if current.isValid():
-                self._confirm_product_at_row(current.row())
+                self.confirm_row_at(current.row())
             direction = -1 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
             target = self._vertical_target(direction)
             if target.isValid():
@@ -1400,6 +1435,14 @@ class InvoiceTableView(QTableView):
         if product is None:
             return False
         return model.confirm_product(row, product)
+
+    def confirm_row_at(self, row: int) -> bool:
+        self._confirm_product_at_row(row)
+        model = self.model()
+        if not isinstance(model, InvoiceTableModel) or not model.confirm_row(row):
+            return False
+        self.row_confirmed.emit(row)
+        return True
 
     def _duplicate_current_row(self) -> None:
         model = self.model()
@@ -1585,6 +1628,7 @@ class InvoiceTableView(QTableView):
 class InvoiceTableEditor(QFrame):
     changed = Signal()
     product_lookup_requested = Signal()
+    confirmation_requested = Signal()
 
     def __init__(
         self,
@@ -1599,9 +1643,12 @@ class InvoiceTableEditor(QFrame):
             "Gõ tên để nhận gợi ý từ danh mục • Chọn gợi ý để điền mã, đơn vị và giá"
         )
         hint.setObjectName("mutedText")
-        lookup_button = QPushButton("Tra sản phẩm…")
-        lookup_button.setObjectName("subtleButton")
-        lookup_button.clicked.connect(self.product_lookup_requested.emit)
+        self.lookup_button = QPushButton("Tra sản phẩm…")
+        self.lookup_button.setObjectName("subtleButton")
+        self.lookup_button.clicked.connect(self.product_lookup_requested.emit)
+        self.confirm_button = QPushButton("XÁC NHẬN")
+        self.confirm_button.setObjectName("confirmButton")
+        self.confirm_button.clicked.connect(self.confirmation_requested.emit)
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
@@ -1617,12 +1664,18 @@ class InvoiceTableEditor(QFrame):
         )
         title_group.addWidget(self.review_status)
         header.addLayout(title_group, 1)
-        header.addWidget(lookup_button)
+        action_group = QVBoxLayout()
+        action_group.setContentsMargins(0, 0, 0, 0)
+        action_group.setSpacing(6)
+        action_group.addWidget(self.lookup_button)
+        action_group.addWidget(self.confirm_button)
+        header.addLayout(action_group)
 
         self.model = InvoiceTableModel(self)
         self.model.content_changed.connect(self.changed)
         self.table = InvoiceTableView(product_repository, self)
         self.table.setModel(self.model)
+        self.table.row_confirmed.connect(self._on_row_confirmed)
         for index, column in enumerate(INVOICE_COLUMNS):
             self.table.setColumnWidth(index, column.width)
 
@@ -1678,6 +1731,13 @@ class InvoiceTableEditor(QFrame):
             self.table.scrollTo(quantity, QAbstractItemView.ScrollHint.EnsureVisible)
             self.table.setFocus()
         return applied
+
+    def _on_row_confirmed(self, _row: int) -> None:
+        if self.model.all_content_rows_confirmed():
+            self.confirmation_requested.emit()
+
+    def confirm_all_rows(self) -> bool:
+        return self.model.confirm_all_rows()
 
     def current_item(self) -> InvoiceItem | None:
         current = self.table.currentIndex()

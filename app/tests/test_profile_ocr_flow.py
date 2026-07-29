@@ -624,6 +624,17 @@ class ProfileOcrFlowTest(unittest.TestCase):
         ):
             self.assertTrue(self.window.editor.model.apply_product(0, target))
 
+        # Chọn sản phẩm chỉ tạo ứng viên alias; xác nhận và Lưu mới được học.
+        learned = self.window.product_repository.product_for_exact_alias("Giấy A4")
+        self.assertIsNotNone(learned)
+        self.assertNotEqual(target.id, learned.id)  # type: ignore[union-attr]
+        self.window._confirm_active_image()
+        with patch.object(
+            QMessageBox,
+            "question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            self.assertTrue(self.window._save_current())
         learned = self.window.product_repository.product_for_exact_alias("Giấy A4")
         self.assertIsNotNone(learned)
         self.assertEqual(target.id, learned.id)  # type: ignore[union-attr]
@@ -737,7 +748,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertEqual("review", stored.ocr_status)
         self.assertTrue(self.window.dirty)
 
-    def test_saving_invoice_confirms_reviewed_images(self) -> None:
+    def test_saving_invoice_only_confirms_explicitly_confirmed_images(self) -> None:
         image = self._prepare_invoice_with_image()
         self.window._ocr_config = self._config()
         _FakeOcrApiClient.result = self._success_result()
@@ -748,9 +759,30 @@ class ProfileOcrFlowTest(unittest.TestCase):
 
         stored = self.repository.get_image(image.id)
         assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+
+        self.window._confirm_active_image()
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+        self.assertTrue(self.window._save_current())
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
         self.assertEqual("confirmed", stored.ocr_status)
         self.assertAlmostEqual(0.8, stored.ocr_confidence or 0)
         self.assertIn("Đã xác nhận", self.window.image_viewer.ocr_status.text())
+
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Dữ liệu đã sửa lại")
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("confirmed", stored.ocr_status)
+
+        self.assertTrue(self.window._save_current())
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
 
     def test_switching_invoice_mid_run_saves_payload_without_touching_table(
         self,

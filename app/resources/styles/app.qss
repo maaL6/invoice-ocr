@@ -27,6 +27,19 @@ QToolButton:hover {
     border-color: #d9e2ea;
 }
 
+QPushButton#confirmButton {
+    background: #1976b9;
+    color: #ffffff;
+    border: 1px solid #15679f;
+    border-radius: 6px;
+    padding: 7px 12px;
+    font-weight: 600;
+}
+
+QPushButton#confirmButton:hover {
+    background: #156aa8;
+}
+
 QFrame#sidebar, QFrame#panel, QFrame#imagePanel, QFrame#tablePanel {
     background: #ffffff;
     border: 1px solid #dfe5eb;

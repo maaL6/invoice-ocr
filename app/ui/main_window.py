@@ -127,6 +127,13 @@ class _BulkOcrWorkResult:
     image_error: str = ""
 
 
+@dataclass(slots=True)
+class _InvoiceWorkspaceDraft:
+    invoice: Invoice
+    image_drafts: dict[str, InvoiceTableDraft]
+    active_image_id: str
+
+
 def _mean_ocr_confidence(rows: tuple[OcrTableRow, ...]) -> float | None:
     """Trung bình confidence của các dòng có confidence; None nếu không có."""
     values = [row.confidence for row in rows if row.confidence is not None]
@@ -172,9 +179,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._bulk_ocr_errors: list[str] = []
         self._bulk_ocr_parallelism = 1
         self._bulk_ocr_key_cursor = 0
-        # Ảnh 'review' có kết quả OCR ĐÃ áp vào bảng trong phiên này; chỉ các
-        # ảnh này mới được chuyển 'confirmed' khi lưu hồ sơ.
-        self._ocr_applied_images: set[str] = set()
+        self._confirmed_ocr_images: set[str] = set()
+        self._unconfirmed_ocr_images: set[str] = set()
         # Cửa sổ đang đóng: _drop_background_results bỏ mọi callback nền muộn.
         self._closing = False
         self.current_invoice: Invoice | None = None
@@ -186,6 +192,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._thumbnail_icon_cache: dict[tuple[str, str], QIcon] = {}
         self._image_preview_cache: dict[tuple[str, int], bytes] = {}
         self._image_item_drafts: dict[str, InvoiceTableDraft] = {}
+        self._invoice_workspace_drafts: dict[str, _InvoiceWorkspaceDraft] = {}
+        self._dirty_invoice_ids: set[str] = set()
         self._editing_image: InvoiceImage | None = None
         self._edit_recipe = ImageEditRecipe()
         self._init_background_dispatch()
@@ -254,8 +262,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.invoice_info.changed.connect(self._mark_dirty)
         self.editor = InvoiceTableEditor(self.product_repository)
         self.editor.changed.connect(self._mark_dirty)
+        self.editor.changed.connect(self._invalidate_active_confirmation)
         self.editor.changed.connect(self._schedule_review_refresh)
         self.editor.product_lookup_requested.connect(self._choose_product)
+        self.editor.confirmation_requested.connect(self._confirm_active_image)
         self.editor.model.product_applied.connect(self._on_table_product_applied)
         self._suppress_product_alias_signal = False
 
@@ -299,7 +309,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         self._build_actions()
         self._build_toolbar()
-        self._build_menu()
         self.statusBar().showMessage("Sẵn sàng")
         # Phiên trước có thể thoát giữa lúc OCR chạy: gỡ 'processing' mồ côi
         # để ảnh không hiển thị "Đang nhận dạng" vô thời hạn.
@@ -416,7 +425,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         # Alias tương thích cho mã/tests cũ; UI chỉ hiển thị một action xuất.
         self.batch_ocr_action = self.export_action
 
-        self.ocr_config_action = QAction("Cấu hình OCR…", self)
+        self.ocr_config_action = QAction("Cài đặt", self)
+        self.ocr_config_action.setToolTip("Cấu hình OCR")
         self.ocr_config_action.triggered.connect(self._configure_ocr)
 
         self.exit_action = QAction("Thoát", self)
@@ -431,41 +441,21 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         toolbar.setIconSize(QSize(20, 20))
         toolbar.addAction(self.new_action)
         toolbar.addAction(self.open_action)
-        toolbar.addAction(self.toggle_sidebar_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.add_image_action)
-        toolbar.addAction(self.catalog_action)
-        toolbar.addSeparator()
         toolbar.addAction(self.save_action)
         toolbar.addAction(self.export_action)
+        toolbar.addAction(self.toggle_sidebar_action)
+
+        spacer = QWidget(toolbar)
+        spacer.setObjectName("mainToolbarSpacer")
+        spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        toolbar.addWidget(spacer)
+
         toolbar.addAction(self.delete_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.history_action)
+        toolbar.addAction(self.catalog_action)
+        toolbar.addAction(self.ocr_config_action)
         self.addToolBar(toolbar)
-
-    def _build_menu(self) -> None:
-        file_menu = self.menuBar().addMenu("&Tệp")
-        file_menu.addAction(self.new_action)
-        file_menu.addAction(self.open_action)
-        file_menu.addAction(self.add_image_action)
-        file_menu.addAction(self.catalog_action)
-        file_menu.addSeparator()
-        file_menu.addAction(self.save_action)
-        file_menu.addAction(self.export_action)
-        file_menu.addAction(self.delete_action)
-        file_menu.addSeparator()
-        file_menu.addAction(self.history_action)
-        file_menu.addSeparator()
-        file_menu.addAction(self.exit_action)
-
-        view_menu = self.menuBar().addMenu("&Hiển thị")
-        view_menu.addAction(self.toggle_sidebar_action)
-
-        data_menu = self.menuBar().addMenu("&Dữ liệu")
-        data_menu.addAction(self.catalog_action)
-
-        settings_menu = self.menuBar().addMenu("&Cài đặt")
-        settings_menu.addAction(self.ocr_config_action)
 
     def _open_product_catalog(self) -> None:
         dialog = ProductCatalogDialog(self.product_repository, parent=self)
@@ -514,14 +504,39 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.statusBar().showMessage(f"Đã điền sản phẩm: {product.name}", 3500)
 
     def _on_table_product_applied(self, row: int, product_value: object) -> None:
-        """Học alias khi một dòng OCR được người dùng chọn lại sản phẩm."""
+        """Ghi nhớ alias tiềm năng; chỉ học khi ảnh đã xác nhận và người dùng bấm Lưu."""
         if self._suppress_product_alias_signal or not isinstance(product_value, Product):
             return
         item = self.editor.model.item_at(row)
         if item is None or not item.ocr_source_text.strip():
             return
-        if self._learn_product_alias(item.ocr_source_text, product_value):
-            self.editor.model.mark_alias_learned(item.id)
+        self.editor.model.mark_alias_candidate(item.id)
+
+    def _invalidate_active_confirmation(self) -> None:
+        if self._active_image_id:
+            self._confirmed_ocr_images.discard(self._active_image_id)
+            image = self.repository.get_image(self._active_image_id)
+            if image is not None and image.ocr_status == "confirmed":
+                self._unconfirmed_ocr_images.add(image.id)
+                self._refresh_image_entry(replace(image, ocr_status="review"))
+
+    def _confirm_active_image(self) -> None:
+        if self.current_invoice is None or not self._active_image_id:
+            self.statusBar().showMessage("Chưa có ảnh để xác nhận", 3000)
+            return
+        if not self.editor.confirm_all_rows():
+            self.statusBar().showMessage("Bảng chưa có dữ liệu để xác nhận", 3000)
+            return
+        self._confirmed_ocr_images.add(self._active_image_id)
+        self._unconfirmed_ocr_images.discard(self._active_image_id)
+        image = self.repository.get_image(self._active_image_id)
+        if image is not None and image.ocr_status in {"review", "confirmed"}:
+            self._refresh_image_entry(replace(image, ocr_status="confirmed"))
+        self._mark_dirty()
+        self._cache_active_image_items()
+        self.statusBar().showMessage(
+            "Đã đánh dấu xác nhận; bấm Lưu để ghi trạng thái", 4000
+        )
 
     def _learn_product_alias(self, raw_text: str, product: Product) -> bool:
         """Ghi alias có xác nhận nếu chuỗi OCR đang thuộc sản phẩm khác."""
@@ -677,25 +692,13 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             feedback = {
                 item.id: row_feedback
                 for item, match, audit in zip(items, matches, audits, strict=True)
+                if not self.editor.model.is_item_confirmed(item.id)
                 if (row_feedback := self._row_feedback(match, audit)) is not None
             }
             self.editor.show_review_feedback(
                 feedback,
                 total=len(items),
             )
-            active_image = self.repository.get_image(self._active_image_id)
-            if active_image is not None and active_image.ocr_status in {
-                "review",
-                "confirmed",
-            }:
-                warnings = self.editor.model.feedback_count()
-                self._update_image_ocr_state(
-                    active_image.id,
-                    "confirmed" if warnings == 0 else "review",
-                    confidence=active_image.ocr_confidence,
-                    message="" if warnings == 0 else active_image.ocr_message,
-                )
-
         def failed(message: str) -> None:
             if generation != self._review_generation:
                 return
@@ -927,22 +930,20 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.statusBar().showMessage("Đã sắp xếp ảnh theo tên", 3000)
 
     def _create_invoice(self) -> None:
-        if not self._can_leave_current():
-            return
+        self._cache_current_workspace()
         invoice = self.repository.create()
         self.current_invoice = invoice
         self._active_image_id = ""
         self._selected_image = None
-        self._image_item_drafts.clear()
+        self._image_item_drafts = {}
         self.invoice_info.set_invoice(invoice)
         self.editor.set_invoice_items(invoice.id, [])
         self._persisted_table_revision = self.editor.model.revision
         # Bảng được nạp lại: kết quả OCR đã áp trước đó không còn trong bảng.
-        self._ocr_applied_images.clear()
         # Hồ sơ khác: xóa ngay kết quả kiểm tra cũ rồi hẹn giờ khớp lại.
         self._clear_review_results()
         self._schedule_review_refresh()
-        self.dirty = False
+        self.dirty = bool(self._dirty_invoice_ids)
         self._refresh_invoice_list(invoice.id)
         self._refresh_images()
         self._update_window_title()
@@ -957,17 +958,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         invoice_id = str(current.data(Qt.ItemDataRole.UserRole))
         if self.current_invoice and invoice_id == self.current_invoice.id:
             return
-        if not self._can_leave_current():
-            self._changing_selection = True
-            self.invoice_list.setCurrentItem(previous)
-            self._changing_selection = False
-            return
         if not self._load_invoice(invoice_id):
             self._changing_selection = True
             self.invoice_list.setCurrentItem(previous)
             self._changing_selection = False
 
     def _load_invoice(self, invoice_id: str) -> bool:
+        if self.current_invoice is not None and self.current_invoice.id != invoice_id:
+            self._cache_current_workspace()
         try:
             invoice = self.repository.get(invoice_id)
             if invoice is None:
@@ -999,22 +997,40 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         # Chỉ thay workspace sau khi toàn bộ dữ liệu hồ sơ mới đã đọc thành công.
         self._review_timer.stop()
         self._selected_image = None
-        self.current_invoice = invoice
-        self._active_image_id = active_image_id
-        self._image_item_drafts.clear()
-        self.invoice_info.set_invoice(invoice)
-        self.editor.set_invoice_items(
-            invoice.id,
-            image_items,
-            image_id=self._active_image_id,
-        )
+        workspace = self._invoice_workspace_drafts.get(invoice_id)
+        if workspace is not None:
+            invoice = workspace.invoice
+            self.current_invoice = invoice
+            self._active_image_id = workspace.active_image_id or active_image_id
+            self._image_item_drafts = workspace.image_drafts
+            self.invoice_info.set_invoice(invoice)
+            draft = self._image_item_drafts.get(self._active_image_id)
+            if draft is not None:
+                self.editor.restore_draft(invoice.id, self._active_image_id, draft)
+            else:
+                self.editor.set_invoice_items(
+                    invoice.id,
+                    self.repository.list_items(
+                        invoice.id, image_id=self._active_image_id
+                    ),
+                    image_id=self._active_image_id,
+                )
+        else:
+            self.current_invoice = invoice
+            self._active_image_id = active_image_id
+            self._image_item_drafts = {}
+            self.invoice_info.set_invoice(invoice)
+            self.editor.set_invoice_items(
+                invoice.id,
+                image_items,
+                image_id=self._active_image_id,
+            )
         self._persisted_table_revision = self.editor.model.revision
         # Bảng được nạp lại: kết quả OCR đã áp trước đó không còn trong bảng.
-        self._ocr_applied_images.clear()
         # Hồ sơ khác: xóa ngay kết quả kiểm tra cũ rồi hẹn giờ khớp lại.
         self._clear_review_results()
         self._schedule_review_refresh()
-        self.dirty = False
+        self.dirty = bool(self._dirty_invoice_ids)
         self._update_window_title()
         self._refresh_images(images=images)
         self.statusBar().showMessage("Đã mở hồ sơ", 2500)
@@ -1024,79 +1040,78 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self.current_invoice is None:
             self.statusBar().showMessage("Chưa có hồ sơ để lưu", 3000)
             return False
-        self._cache_active_image_items()
-        alias_candidates = (
-            [
-                candidate
-                for draft in self._image_item_drafts.values()
-                for candidate in draft.alias_learning_candidates()
-            ]
-            if self._image_item_drafts
-            else self.editor.alias_learning_candidates()
-        )
+        self._cache_current_workspace()
+        targets = sorted(self._dirty_invoice_ids)
+        if not targets:
+            self.statusBar().showMessage("Không có thay đổi cần lưu", 3000)
+            return True
+        saved_invoices: dict[str, Invoice] = {}
         try:
-            self.current_invoice = self.repository.save(self.invoice_info.invoice_value())
-            saved_by_image: dict[str, list[InvoiceItem]] = {}
-            if self._image_item_drafts:
-                for image_id, draft in self._image_item_drafts.items():
-                    saved_by_image[image_id] = self.repository.replace_items(
-                        self.current_invoice.id,
+            for invoice_id in targets:
+                workspace = self._invoice_workspace_drafts[invoice_id]
+                saved_invoice = self.repository.save(workspace.invoice)
+                saved_invoices[invoice_id] = saved_invoice
+                workspace.invoice = saved_invoice
+                for image_id, draft in workspace.image_drafts.items():
+                    self.repository.replace_items(
+                        invoice_id,
                         draft.editable_items(),
                         image_id=image_id,
                     )
-                saved_items = saved_by_image.get(self._active_image_id, [])
-            else:
-                items = self.editor.invoice_items()
-                current_image_id = items[0].image_id if items else self._active_image_id
-                saved_items = self.repository.replace_items(
-                    self.current_invoice.id,
-                    items,
-                    image_id=current_image_id,
-                )
+                    image = self.repository.get_image(image_id)
+                    if image_id in self._confirmed_ocr_images:
+                        for candidate in draft.alias_learning_candidates():
+                            if candidate.product_id is None:
+                                continue
+                            product = self.product_repository.get(candidate.product_id)
+                            if product is not None and self._learn_product_alias(
+                                candidate.ocr_source_text, product
+                            ):
+                                draft.alias_dirty_item_ids.discard(candidate.id)
+                    if (
+                        image is not None
+                        and image.ocr_status in {"review", "confirmed"}
+                        and image_id in self._confirmed_ocr_images
+                    ):
+                        self._update_image_ocr_state(
+                            image.id,
+                            "confirmed",
+                            confidence=image.ocr_confidence,
+                            message=image.ocr_message,
+                        )
+                    elif (
+                        image is not None
+                        and image.ocr_status == "confirmed"
+                        and image_id in self._unconfirmed_ocr_images
+                    ):
+                        self._update_image_ocr_state(
+                            image.id,
+                            "review",
+                            confidence=image.ocr_confidence,
+                            message=image.ocr_message,
+                        )
         except Exception as error:
             QMessageBox.critical(self, "Không thể lưu", str(error))
             return False
-        self.invoice_info.set_invoice(self.current_invoice)
-        self.editor.set_invoice_items(
-            self.current_invoice.id, saved_items, image_id=self._active_image_id
-        )
+        self._dirty_invoice_ids.difference_update(targets)
+        saved_image_ids = {
+            image_id
+            for invoice_id in targets
+            for image_id in self._invoice_workspace_drafts[invoice_id].image_drafts
+        }
+        self._confirmed_ocr_images.difference_update(saved_image_ids)
+        self._unconfirmed_ocr_images.difference_update(saved_image_ids)
+        if self.current_invoice.id in saved_invoices:
+            self.current_invoice = saved_invoices[self.current_invoice.id]
+            self.invoice_info.set_invoice(self.current_invoice)
         self._persisted_table_revision = self.editor.model.revision
-        self._image_item_drafts.clear()
-        for candidate in alias_candidates:
-            if candidate.product_id is None:
-                continue
-            product = self.product_repository.get(candidate.product_id)
-            if product is not None:
-                self._learn_product_alias(candidate.ocr_source_text, product)
-        # Lưu xong bảng được nạp lại (dòng trống bị dồn): khớp lại để ánh xạ
-        # và cảnh báo ngầm không bị lỗi thời.
         self._schedule_review_refresh()
-        self.dirty = False
-        self._confirm_reviewed_images(self.current_invoice.id)
+        self.dirty = bool(self._dirty_invoice_ids)
         self._refresh_invoice_list(self.current_invoice.id)
-        self.statusBar().showMessage("Đã lưu hồ sơ", 3000)
+        self.statusBar().showMessage(
+            f"Đã lưu {len(targets)} hồ sơ", 3000
+        )
         return True
-
-    def _confirm_reviewed_images(self, invoice_id: str) -> None:
-        """Lưu hồ sơ thành công: ảnh 'review' ĐÃ áp vào bảng thành 'confirmed'.
-
-        Ảnh 'review' mà kết quả OCR chưa từng vào bảng (hồ sơ bị đổi trong
-        lúc chạy, hoặc người dùng giữ dữ liệu cũ khi được hỏi) giữ nguyên
-        trạng thái để còn được kiểm tra; nếu không, ocr_status trong DB sẽ
-        nói dối rằng dữ liệu đã được xác nhận.
-        """
-        for image in self.repository.list_images(invoice_id):
-            if image.ocr_status != "review":
-                continue
-            if image.id not in self._ocr_applied_images:
-                continue
-            self._ocr_applied_images.discard(image.id)
-            self._update_image_ocr_state(
-                image.id,
-                "confirmed",
-                confidence=image.ocr_confidence,
-                message=image.ocr_message,
-            )
 
     def _delete_current(self) -> None:
         if self.current_invoice is None:
@@ -1119,7 +1134,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             QMessageBox.critical(self, "Không thể xóa", str(error))
             return
         self.current_invoice = None
-        self.dirty = False
+        self._dirty_invoice_ids.discard(invoice_id)
+        self._invoice_workspace_drafts.pop(invoice_id, None)
+        self.dirty = bool(self._dirty_invoice_ids)
         self._refresh_invoice_list()
         if self.invoice_list.count():
             self.invoice_list.setCurrentRow(0)
@@ -1244,9 +1261,27 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
     def _cache_active_image_items(self) -> None:
         """Keep unsaved rows for each image while the user changes selection."""
-        if self.current_invoice is None or not self._active_image_id:
+        if self.current_invoice is None:
             return
         self._image_item_drafts[self._active_image_id] = self.editor.create_draft()
+
+    def _cache_current_workspace(self) -> None:
+        """Giữ toàn bộ bản nháp của hồ sơ hiện tại khi người dùng chuyển hồ sơ."""
+        if self.current_invoice is None:
+            return
+        self._cache_active_image_items()
+        invoice = (
+            self.invoice_info.invoice_value()
+            if self.current_invoice.id in self._dirty_invoice_ids
+            else self.current_invoice
+        )
+        self._invoice_workspace_drafts[self.current_invoice.id] = (
+            _InvoiceWorkspaceDraft(
+                invoice=invoice,
+                image_drafts=self._image_item_drafts,
+                active_image_id=self._active_image_id,
+            )
+        )
 
     def _show_selected_image(self, image: InvoiceImage) -> None:
         cache_key = (image.id, image.edit_version)
@@ -1333,7 +1368,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self._show_selected_image(image)
                 QMessageBox.warning(self, "Không thể xoay ảnh", "Kết quả lưu không hợp lệ.")
                 return
-            self._ocr_applied_images.discard(result.id)
             self._refresh_image_entry(result)
             if self._selected_image is not None and self._selected_image.id == result.id:
                 self._selected_image = result
@@ -1416,7 +1450,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self.image_viewer.set_edit_busy(False)
                 QMessageBox.critical(self, "Không thể lưu ảnh", "Kết quả lưu ảnh không hợp lệ.")
                 return
-            self._ocr_applied_images.discard(updated.id)
             self._finish_image_edit(updated)
             self.statusBar().showMessage(
                 "Đã lưu ảnh xử lý; ảnh gốc được giữ nguyên", 4000
@@ -1455,7 +1488,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         except Exception as error:
             QMessageBox.critical(self, "Không thể khôi phục", str(error))
             return
-        self._ocr_applied_images.discard(updated.id)
         self._finish_image_edit(updated)
 
     def _finish_image_edit(self, image: InvoiceImage) -> None:
@@ -1901,7 +1933,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 )
             )
         saved = self.repository.replace_items(image.invoice_id, items, image_id=image.id)
-        self._ocr_applied_images.add(image.id)
         self._update_image_ocr_state(
             image.id,
             "review",
@@ -2302,7 +2333,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.editor.set_invoice_items(
                 image.invoice_id, saved, image_id=image.id
             )
-            self._ocr_applied_images.add(image.id)
             self._schedule_review_refresh()
         return True
 
@@ -2648,7 +2678,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.editor.apply_ocr_rows(rows)
         self._mark_dirty()
         # Kết quả đã thật sự vào bảng: khi lưu hồ sơ mới được phép 'confirmed'.
-        self._ocr_applied_images.add(image.id)
         self._update_image_ocr_state(image.id, "review", confidence=confidence)
         message = (
             f"OCR nhận dạng {len(result.rows)} dòng"
@@ -2790,6 +2819,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
     def _mark_dirty(self) -> None:
         if self.current_invoice is None:
             return
+        self._dirty_invoice_ids.add(self.current_invoice.id)
         self.dirty = True
         self._update_window_title()
         self.statusBar().showMessage("Có thay đổi chưa lưu")
@@ -2809,6 +2839,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if answer == QMessageBox.StandardButton.Save:
             return self._save_current()
         if answer == QMessageBox.StandardButton.Discard:
+            self._dirty_invoice_ids.clear()
+            self._invoice_workspace_drafts.clear()
             self.dirty = False
             return True
         return False
@@ -2850,9 +2882,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.current_invoice = None
         self._active_image_id = ""
         self._persisted_table_revision = -1
-        self._image_item_drafts.clear()
-        self._ocr_applied_images.clear()
-        self.dirty = False
+        self._image_item_drafts = {}
+        self.dirty = bool(self._dirty_invoice_ids)
         self.invoice_info.set_invoice(None)
         self.editor.set_invoice_items(None, [])
         self._review_timer.stop()

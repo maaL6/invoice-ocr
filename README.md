@@ -102,8 +102,8 @@ cho sản phẩm chưa có. Mỗi dòng được kiểm tra số lượng × đ�
 OCR API Lab ở trên chỉ là ứng dụng thử nghiệm độc lập. Ứng dụng chính không mở
 cửa sổ Lab, không dùng session của Lab và không phụ thuộc vào database của Lab.
 
-Trong ứng dụng chính, người dùng cấu hình một API đang hoạt động tại menu
-**Cài đặt → Cấu hình OCR…**. Endpoint, provider, model và timeout được lưu trong
+Trong ứng dụng chính, người dùng cấu hình một API đang hoạt động bằng cách mở
+**Cài đặt** ở mép phải thanh công cụ. Endpoint, provider, model và timeout được lưu trong
 dữ liệu ứng dụng. Có thể nhập nhiều API key (mỗi dòng một key), chọn số ảnh xử lý
 song song và nhập/xuất toàn bộ cấu hình bằng file JSON. Các API key được lưu trực
 tiếp trong `ocr_settings.json`. Prompt và schema đầu ra do ứng dụng quản lý nội bộ.
@@ -119,8 +119,8 @@ sản phẩm → tự điền kết quả từ 50 điểm trở lên → đối 
 đến dưới 90 vẫn được điền nhưng giữ nền vàng và tooltip yêu cầu kiểm tra lại; từ
 90 trở lên được xem là khớp chắc chắn. Toàn bộ bước khớp và đối soát chạy nền,
 không có màn hình hay tab trung gian. Khi người dùng sửa tên/mã/đơn vị của một
-dòng OCR và sản phẩm được xác định lại, mô tả OCR nguyên bản được học thành alias
-lúc lưu hồ sơ.
+dòng OCR và sản phẩm được xác định lại, mô tả OCR nguyên bản chỉ được học thành
+alias sau khi ảnh đã được xác nhận rồi người dùng bấm **Lưu**.
 
 ## Chức năng đã có
 
@@ -140,8 +140,12 @@ lúc lưu hồ sơ.
 - Mỗi ảnh có trạng thái OCR; nút nhận dạng gọi API và tự khớp kết quả với danh mục sản phẩm.
 - Khớp sản phẩm và đối soát chạy tự động ở nền; kết quả chắc chắn được điền thẳng,
   còn lỗi hoặc dữ liệu thiếu được đánh dấu ngay trên dòng tương ứng.
-- Chỉnh lại thông tin sản phẩm trên dòng OCR rồi lưu sẽ cập nhật alias để lần sau
-  hệ thống tự nhận đúng cách viết đó; chỉnh số lượng hoặc đơn giá không làm học alias.
+- Có thể chuyển hồ sơ mà không mất dữ liệu đang nhập; nút **Lưu** ghi toàn bộ hồ sơ
+  có thay đổi đang được giữ trong bộ nhớ.
+- Kết quả OCR chưa xác nhận vẫn được lưu nhưng không học alias. Enter giữ nguyên luồng
+  xác nhận dòng hiện tại; nút **XÁC NHẬN** dưới **Tra sản phẩm…** xác nhận nhanh ảnh hiện tại.
+- Chỉ ảnh đã xác nhận mới cập nhật alias khi bấm **Lưu**; chỉnh số lượng hoặc đơn giá
+  không làm học alias.
 - Nhập thông tin chung của hóa đơn trong khối có thể thu gọn phía trên bảng.
 - Ẩn/hiện thanh bên bằng nút trên giao diện hoặc `Ctrl+B` để tăng không gian nhập liệu.
 - Bảng nhập trực tiếp theo mẫu: tên/quy cách, mã số, đơn vị tính, số lượng yêu cầu,
@@ -174,7 +178,7 @@ lúc lưu hồ sơ.
 
 ## Nhập bảng giá sản phẩm
 
-1. Mở **Dữ liệu → Danh mục sản phẩm** hoặc bấm **Danh mục sản phẩm** trên thanh công cụ.
+1. Bấm **Danh mục sản phẩm** trên thanh công cụ.
 2. Chọn **Nhập từ Excel…** và chọn file `.xlsx`/`.xlsm`.
 3. Kiểm tra các dòng hợp lệ, cảnh báo và dòng bị bỏ qua trong màn hình xem trước.
 4. Xác nhận import. Khi nhập hóa đơn, bấm **Tra sản phẩm…** để tìm và tự điền dữ liệu.

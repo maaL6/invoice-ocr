@@ -82,6 +82,46 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual(1, self.window.image_list.count())
         self.assertEqual("HD-CHUA-LUU", self.window.invoice_info.document_number.text())
 
+    def test_switching_profiles_keeps_drafts_and_save_persists_all(self) -> None:
+        self.window._create_invoice()
+        first_id = self.window.current_invoice.id
+        self.window.invoice_info.document_number.setText("HS-NHAP-1")
+        first_model = self.window.editor.model
+        first_model.setData(
+            first_model.index(0, first_model.column_for_key("description")),
+            "Dòng hồ sơ một",
+        )
+
+        self.window._create_invoice()
+        second_id = self.window.current_invoice.id
+        self.window.invoice_info.document_number.setText("HS-NHAP-2")
+        second_model = self.window.editor.model
+        second_model.setData(
+            second_model.index(0, second_model.column_for_key("description")),
+            "Dòng hồ sơ hai",
+        )
+
+        self.assertTrue(self.window._load_invoice(first_id))
+        self.assertEqual("HS-NHAP-1", self.window.invoice_info.document_number.text())
+        self.assertEqual(
+            "Dòng hồ sơ một",
+            self.window.editor.model.data(
+                self.window.editor.model.index(
+                    0, self.window.editor.model.column_for_key("description")
+                )
+            ),
+        )
+
+        self.assertTrue(self.window._save_current())
+        self.assertEqual("HS-NHAP-1", self.window.repository.get(first_id).document_number)
+        self.assertEqual("HS-NHAP-2", self.window.repository.get(second_id).document_number)
+        self.assertEqual(
+            "Dòng hồ sơ một", self.window.repository.list_items(first_id)[0].description
+        )
+        self.assertEqual(
+            "Dòng hồ sơ hai", self.window.repository.list_items(second_id)[0].description
+        )
+
     def test_double_clicking_profile_name_renames_it_without_losing_form_data(self) -> None:
         self.window._create_invoice()
         invoice_id = self.window.current_invoice.id
