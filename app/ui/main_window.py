@@ -11,6 +11,7 @@ from PySide6.QtCore import QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -208,18 +209,27 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.resize(1600, 880)
         self.setAcceptDrops(True)
 
-        self.invoice_list = QListWidget()
-        self.invoice_list.setObjectName("invoiceList")
-        self.invoice_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.invoice_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.invoice_list.setWordWrap(True)
-        self.invoice_list.currentItemChanged.connect(self._invoice_selected)
-        self.invoice_list.itemDoubleClicked.connect(self._rename_invoice_from_list)
+        self.invoice_combo = QComboBox()
+        self.invoice_combo.setObjectName("invoiceCombo")
+        self.invoice_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.invoice_combo.setMinimumContentsLength(18)
+        self.invoice_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.invoice_combo.setFixedHeight(34)
+        self.invoice_combo.currentIndexChanged.connect(self._invoice_selected)
+        self.rename_invoice_button = QPushButton("Đổi tên")
+        self.rename_invoice_button.setObjectName("renameInvoiceButton")
+        self.rename_invoice_button.setToolTip("Đổi tên hồ sơ đang chọn")
+        self.rename_invoice_button.setFixedSize(70, 34)
+        self.rename_invoice_button.clicked.connect(self._rename_selected_invoice)
 
         self.image_list = QListWidget()
         self.image_list.setObjectName("imageList")
-        self.image_list.setIconSize(QSize(76, 62))
-        self.image_list.setSpacing(4)
+        self.image_list.setIconSize(QSize(60, 52))
+        self.image_list.setSpacing(1)
         self.image_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.image_list.setWordWrap(True)
         self.image_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
@@ -338,8 +348,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         sidebar_header.addStretch(1)
         sidebar_header.addWidget(self.sidebar_hide_button)
 
-        invoice_hint = QLabel("Chọn một hồ sơ để mở")
-        invoice_hint.setObjectName("mutedText")
+        profile_selector = QHBoxLayout()
+        profile_selector.setContentsMargins(0, 0, 0, 0)
+        profile_selector.setSpacing(6)
+        profile_selector.addWidget(self.invoice_combo, 1)
+        profile_selector.addWidget(self.rename_invoice_button)
         image_title = QLabel("Ảnh đính kèm")
         image_title.setObjectName("sectionTitle")
         drop_hint = QLabel("Có thể kéo ảnh vào cửa sổ")
@@ -353,14 +366,13 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(14, 16, 14, 14)
         layout.addLayout(sidebar_header)
-        layout.addWidget(invoice_hint)
-        layout.addSpacing(6)
-        layout.addWidget(self.invoice_list, 2)
-        layout.addSpacing(12)
+        layout.addSpacing(4)
+        layout.addLayout(profile_selector)
+        layout.addSpacing(10)
         layout.addWidget(image_title)
         layout.addWidget(drop_hint)
         layout.addSpacing(4)
-        layout.addWidget(self.image_list, 5)
+        layout.addWidget(self.image_list, 1)
         layout.addWidget(self.sort_images_button)
         layout.addLayout(image_buttons)
         layout.addWidget(self.image_date_input)
@@ -519,6 +531,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             if image is not None and image.ocr_status == "confirmed":
                 self._unconfirmed_ocr_images.add(image.id)
                 self._refresh_image_entry(replace(image, ocr_status="review"))
+                self._update_current_invoice_combo_label()
 
     def _confirm_active_image(self) -> None:
         if self.current_invoice is None or not self._active_image_id:
@@ -532,6 +545,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         image = self.repository.get_image(self._active_image_id)
         if image is not None and image.ocr_status in {"review", "confirmed"}:
             self._refresh_image_entry(replace(image, ocr_status="confirmed"))
+            self._update_current_invoice_combo_label()
         self._mark_dirty()
         self._cache_active_image_items()
         self.statusBar().showMessage(
@@ -713,36 +727,107 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._review_matches = []
         self.editor.clear_review_feedback()
 
-    def _refresh_invoice_list(self, select_id: str | None = None) -> None:
-        self._changing_selection = True
-        self.invoice_list.clear()
-        selected_item: QListWidgetItem | None = None
-        status_labels = {
-            "draft": "Chưa nhập",
-            "in_progress": "Đang nhập",
-            "completed": "Đã hoàn tất",
-        }
-        for invoice in self.repository.list_all():
-            title = (
-                invoice.document_number.strip()
-                or InvoiceRepository.DEFAULT_INVOICE_NAME
+    def _effective_invoice(self, invoice: Invoice) -> Invoice:
+        workspace = self._invoice_workspace_drafts.get(invoice.id)
+        if workspace is not None:
+            return workspace.invoice
+        if self.current_invoice is not None and self.current_invoice.id == invoice.id:
+            return self.invoice_info.invoice_value()
+        return invoice
+
+    def _actual_invoice_status(self, invoice: Invoice) -> str:
+        effective = self._effective_invoice(invoice)
+        images = self.repository.list_images(invoice.id)
+        image_statuses = [
+            (
+                "confirmed"
+                if image.id in self._confirmed_ocr_images
+                else (
+                    "review"
+                    if image.id in self._unconfirmed_ocr_images
+                    else image.ocr_status
+                )
             )
-            secondary = invoice.seller or invoice.document_type
-            item = QListWidgetItem(f"{title}\n{secondary}  •  {status_labels.get(invoice.status, invoice.status)}")
-            item.setData(Qt.ItemDataRole.UserRole, invoice.id)
-            item.setToolTip(f"Cập nhật: {invoice.updated_at}")
-            self.invoice_list.addItem(item)
+            for image in images
+        ]
+        if images and all(status == "confirmed" for status in image_statuses):
+            return "Đã hoàn tất"
+
+        workspace = self._invoice_workspace_drafts.get(invoice.id)
+        has_draft_items = bool(
+            workspace
+            and any(
+                draft.editable_items()
+                for draft in workspace.image_drafts.values()
+            )
+        )
+        has_live_items = bool(
+            self.current_invoice is not None
+            and self.current_invoice.id == invoice.id
+            and self.editor.invoice_items()
+        )
+        has_saved_items = bool(self.repository.list_items(invoice.id))
+        has_information = any(
+            value.strip()
+            for value in (
+                effective.seller,
+                effective.receiver,
+                effective.address,
+                effective.tax_code,
+                effective.creator,
+                effective.notes,
+            )
+        )
+        if images or has_draft_items or has_live_items or has_saved_items or has_information:
+            return "Đang nhập"
+        return "Chưa nhập"
+
+    def _invoice_combo_text(self, invoice: Invoice) -> str:
+        effective = self._effective_invoice(invoice)
+        title = (
+            effective.document_number.strip()
+            or InvoiceRepository.DEFAULT_INVOICE_NAME
+        )
+        return f"{title} — {self._actual_invoice_status(invoice)}"
+
+    def _refresh_invoice_list(self, select_id: str | None = None) -> None:
+        invoices = self.repository.list_all()
+        self._changing_selection = True
+        self.invoice_combo.blockSignals(True)
+        self.invoice_combo.clear()
+        self.invoice_combo.addItem("Chọn hồ sơ…", None)
+        selected_index = 0
+        for invoice in invoices:
+            self.invoice_combo.addItem(self._invoice_combo_text(invoice), invoice.id)
+            index = self.invoice_combo.count() - 1
+            self.invoice_combo.setItemData(
+                index,
+                f"Cập nhật: {invoice.updated_at}",
+                Qt.ItemDataRole.ToolTipRole,
+            )
             if invoice.id == select_id:
-                selected_item = item
-        if selected_item is not None:
-            self.invoice_list.setCurrentItem(selected_item)
+                selected_index = index
+        self.invoice_combo.setCurrentIndex(selected_index)
+        self.invoice_combo.blockSignals(False)
         self._changing_selection = False
-        if self.invoice_list.count() == 0:
+        self.rename_invoice_button.setEnabled(selected_index > 0)
+        if not invoices:
             self._clear_workspace()
 
-    def _rename_invoice_from_list(self, item: QListWidgetItem) -> None:
-        invoice_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
-        invoice = self.repository.get(invoice_id)
+    def _update_current_invoice_combo_label(self) -> None:
+        if self._closing or self.current_invoice is None:
+            return
+        index = self.invoice_combo.findData(self.current_invoice.id)
+        if index >= 0:
+            invoice = self.repository.get(self.current_invoice.id) or self.current_invoice
+            self.invoice_combo.setItemText(index, self._invoice_combo_text(invoice))
+
+    def _rename_selected_invoice(self) -> None:
+        invoice_id = str(self.invoice_combo.currentData() or "")
+        if not invoice_id:
+            return
+        workspace = self._invoice_workspace_drafts.get(invoice_id)
+        invoice = workspace.invoice if workspace is not None else self.repository.get(invoice_id)
         if invoice is None:
             QMessageBox.warning(self, "Không tìm thấy", "Hồ sơ này không còn tồn tại.")
             self._refresh_invoice_list(
@@ -772,6 +857,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             QMessageBox.critical(self, "Không thể đổi tên hồ sơ", str(error))
             return
 
+        if workspace is not None:
+            workspace.invoice = replace(
+                workspace.invoice,
+                document_number=renamed.document_number,
+                updated_at=renamed.updated_at,
+            )
         if self.current_invoice is not None and self.current_invoice.id == renamed.id:
             self.current_invoice = replace(
                 self.current_invoice,
@@ -785,6 +876,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         )
         self._refresh_invoice_list(selected_id)
         self.statusBar().showMessage(f"Đã đổi tên hồ sơ thành “{name}”", 3500)
+
+    @staticmethod
+    def _image_list_text(image: InvoiceImage, order: int) -> str:
+        status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
+        lines = []
+        if image.document_date.strip():
+            lines.append(image.document_date.strip())
+        lines.append(image.original_name)
+        lines.append(f"{order:02d} • {status}")
+        return "\n".join(lines)
 
     def _refresh_images(
         self,
@@ -817,7 +918,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 )
                 self._thumbnail_icon_cache[cache_key] = icon
             status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
-            item = QListWidgetItem(icon, f"{image.original_name}\n{order:02d} • {status}")
+            item = QListWidgetItem(icon, self._image_list_text(image, order))
             item.setData(Qt.ItemDataRole.UserRole, image)
             details = [str(path), f"Trạng thái OCR: {status}"]
             if image.ocr_confidence is not None:
@@ -868,6 +969,21 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 image = item.data(Qt.ItemDataRole.UserRole)
                 if isinstance(image, InvoiceImage) and image.id == updated.id:
                     item.setData(Qt.ItemDataRole.UserRole, updated)
+                    item.setText(self._image_list_text(updated, row + 1))
+                    item.setToolTip(
+                        "\n".join(
+                            [
+                                str(self.image_service.thumbnail_path(updated)),
+                                f"Trạng thái OCR: {OCR_STATUS_LABELS.get(updated.ocr_status, updated.ocr_status)}",
+                                *(
+                                    [f"Ngày ảnh: {updated.document_date}"]
+                                    if updated.document_date
+                                    else []
+                                ),
+                                *([updated.note_text] if updated.note_text else []),
+                            ]
+                        )
+                    )
                     break
 
     def _load_image_metadata(self, image: InvoiceImage | None) -> None:
@@ -899,8 +1015,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             image = item.data(Qt.ItemDataRole.UserRole)
             if isinstance(image, InvoiceImage):
                 image.display_order = row
-                status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
-                item.setText(f"{image.original_name}\n{row + 1:02d} • {status}")
+                item.setText(self._image_list_text(image, row + 1))
 
     @staticmethod
     def _image_name_sort_key(item: QListWidgetItem) -> tuple[object, ...]:
@@ -950,18 +1065,21 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.invoice_info.focus_primary_field()
         self.statusBar().showMessage("Đã tạo hồ sơ mới", 3000)
 
-    def _invoice_selected(
-        self, current: QListWidgetItem | None, previous: QListWidgetItem | None
-    ) -> None:
-        if self._changing_selection or current is None:
+    def _invoice_selected(self, index: int) -> None:
+        if self._changing_selection:
             return
-        invoice_id = str(current.data(Qt.ItemDataRole.UserRole))
+        invoice_id = str(self.invoice_combo.itemData(index) or "")
+        self.rename_invoice_button.setEnabled(bool(invoice_id))
+        if not invoice_id:
+            self._cache_current_workspace()
+            self._clear_workspace()
+            return
         if self.current_invoice and invoice_id == self.current_invoice.id:
             return
         if not self._load_invoice(invoice_id):
-            self._changing_selection = True
-            self.invoice_list.setCurrentItem(previous)
-            self._changing_selection = False
+            self._refresh_invoice_list(
+                self.current_invoice.id if self.current_invoice is not None else None
+            )
 
     def _load_invoice(self, invoice_id: str) -> bool:
         if self.current_invoice is not None and self.current_invoice.id != invoice_id:
@@ -1138,8 +1256,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._invoice_workspace_drafts.pop(invoice_id, None)
         self.dirty = bool(self._dirty_invoice_ids)
         self._refresh_invoice_list()
-        if self.invoice_list.count():
-            self.invoice_list.setCurrentRow(0)
+        if self.invoice_combo.count() > 1:
+            self.invoice_combo.setCurrentIndex(1)
         self.statusBar().showMessage("Đã xóa hồ sơ", 3000)
 
     def _choose_images(self) -> None:
@@ -1506,7 +1624,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._refresh_image_entry(image)
 
     def _set_image_edit_locked(self, locked: bool) -> None:
-        self.invoice_list.setEnabled(not locked)
+        self.invoice_combo.setEnabled(not locked)
+        self.rename_invoice_button.setEnabled(
+            not locked and bool(self.invoice_combo.currentData())
+        )
         self.image_list.setEnabled(not locked)
         self.add_image_button.setEnabled(not locked)
         self.remove_image_button.setEnabled(not locked)
@@ -2038,7 +2159,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         """Ngăn thao tác làm đổi phạm vi hồ sơ khi một lô OCR đang chạy."""
         enabled = not locked
         for widget in (
-            self.invoice_list,
+            self.invoice_combo,
+            self.rename_invoice_button,
             self.add_image_button,
             self.remove_image_button,
         ):
@@ -2700,6 +2822,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         )
         if updated is not None:
             self._refresh_image_entry(updated)
+            self._update_current_invoice_combo_label()
         return updated
 
     def _refresh_image_entry(self, image: InvoiceImage) -> None:
@@ -2711,7 +2834,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 continue
             status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
             item.setData(Qt.ItemDataRole.UserRole, image)
-            item.setText(f"{image.original_name}\n{row + 1:02d} • {status}")
+            item.setText(self._image_list_text(image, row + 1))
             details = [
                 str(self.image_service.thumbnail_path(image)),
                 f"Trạng thái OCR: {status}",
@@ -2785,9 +2908,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
     def _focus_invoice_list(self) -> None:
         if not self.sidebar.isVisible():
             self._set_sidebar_visible(True)
-        self.invoice_list.setFocus()
-        if not self.invoice_list.currentItem() and self.invoice_list.count():
-            self.invoice_list.setCurrentRow(0)
+        self.invoice_combo.setFocus()
+        if self.invoice_combo.currentIndex() == 0 and self.invoice_combo.count() > 1:
+            self.invoice_combo.showPopup()
 
     def _set_sidebar_visible(self, visible: bool) -> None:
         if not visible and self.sidebar.isVisible():
@@ -2822,6 +2945,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._dirty_invoice_ids.add(self.current_invoice.id)
         self.dirty = True
         self._update_window_title()
+        self._update_current_invoice_combo_label()
         self.statusBar().showMessage("Có thay đổi chưa lưu")
 
     def _can_leave_current(self) -> bool:

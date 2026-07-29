@@ -134,6 +134,24 @@ QListWidget::item:selected {
     color: #0b3558;
 }
 
+QComboBox#invoiceCombo {
+    min-height: 20px;
+}
+
+QPushButton#renameInvoiceButton {
+    padding: 7px 9px;
+}
+
+QListWidget#imageList {
+    padding: 2px;
+}
+
+QListWidget#imageList::item {
+    padding: 4px;
+    margin: 0px;
+    border-radius: 5px;
+}
+
 QLineEdit, QComboBox, QDateEdit, QPlainTextEdit {
     background: #ffffff;
     color: #17202a;

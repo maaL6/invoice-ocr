@@ -122,18 +122,16 @@ class MainWindowWorkflowTest(unittest.TestCase):
             "Dòng hồ sơ hai", self.window.repository.list_items(second_id)[0].description
         )
 
-    def test_double_clicking_profile_name_renames_it_without_losing_form_data(self) -> None:
+    def test_rename_profile_button_keeps_unsaved_form_data(self) -> None:
         self.window._create_invoice()
         invoice_id = self.window.current_invoice.id
         self.window.invoice_info.seller.setText("Đơn vị đang nhập dở")
-        item = self.window.invoice_list.currentItem()
-        assert item is not None
 
         with patch(
             "app.ui.main_window.QInputDialog.getText",
             return_value=("Phiếu xuất kho tháng 7", True),
         ):
-            self.window.invoice_list.itemDoubleClicked.emit(item)
+            self.window.rename_invoice_button.click()
 
         renamed = self.window.repository.get(invoice_id)
         assert renamed is not None
@@ -144,8 +142,41 @@ class MainWindowWorkflowTest(unittest.TestCase):
         )
         self.assertEqual("Đơn vị đang nhập dở", self.window.invoice_info.seller.text())
         self.assertIn(
-            "Phiếu xuất kho tháng 7", self.window.invoice_list.currentItem().text()
+            "Phiếu xuất kho tháng 7", self.window.invoice_combo.currentText()
         )
+
+    def test_profile_dropdown_loads_images_only_after_selection(self) -> None:
+        self.window._create_invoice()
+        invoice_id = self.window.current_invoice.id
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+
+        self.window.invoice_combo.setCurrentIndex(0)
+        self.app.processEvents()
+        self.assertIsNone(self.window.current_invoice)
+        self.assertEqual(0, self.window.image_list.count())
+
+        index = self.window.invoice_combo.findData(invoice_id)
+        self.assertGreater(index, 0)
+        self.window.invoice_combo.setCurrentIndex(index)
+        self.app.processEvents()
+        self.assertEqual(invoice_id, self.window.current_invoice.id)
+        self.assertEqual(1, self.window.image_list.count())
+
+    def test_profile_dropdown_uses_actual_status(self) -> None:
+        self.window._create_invoice()
+        self.assertIn("Chưa nhập", self.window.invoice_combo.currentText())
+
+        self.window.invoice_info.seller.setText("Công ty đang nhập")
+        self.assertIn("Đang nhập", self.window.invoice_combo.currentText())
+
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        image = self.window._selected_image
+        assert image is not None
+        self.window.repository.update_image_ocr_status(image.id, "confirmed")
+        self.window._refresh_invoice_list(self.window.current_invoice.id)
+        self.assertIn("Đã hoàn tất", self.window.invoice_combo.currentText())
 
     def test_batch_export_allows_a_legacy_blank_profile_name(self) -> None:
         self.window._create_invoice()
@@ -238,6 +269,8 @@ class MainWindowWorkflowTest(unittest.TestCase):
         )
         self.assertEqual("28.7.2026", self.window.image_date_input.text())
         self.assertEqual("Kho A", self.window.image_note_input.text())
+        self.assertTrue(self.window.image_list.item(0).text().startswith("28.7.2026\n"))
+        self.assertIn("hoa-don.png", self.window.image_list.item(0).text().splitlines()[1])
         images = self.window.repository.list_images(self.window.current_invoice.id)
         self.assertEqual("Kho A", images[0].note_text)
         self.assertEqual("Kho B", images[1].note_text)
