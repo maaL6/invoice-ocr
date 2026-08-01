@@ -4,7 +4,6 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.database.connection import Database
@@ -17,7 +16,13 @@ def resolve_data_dir() -> Path:
     override = os.environ.get("INVOICE_APP_DATA_DIR")
     if override:
         return Path(override).expanduser().resolve()
-    return Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+    # Keep all user data beside the application so the app can be backed up or
+    # moved together with its database, settings, aliases, and images.
+    if getattr(sys, "frozen", False):
+        application_dir = Path(sys.executable).resolve().parent
+    else:
+        application_dir = Path(__file__).resolve().parent.parent
+    return application_dir / "app_data"
 
 
 def load_stylesheet(app: QApplication) -> None:

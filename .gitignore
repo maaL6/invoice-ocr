@@ -35,6 +35,8 @@ test-results/
 
 # Local application data
 .local-data/
+app_data/
+app_data.empty-initial/
 *.sqlite
 *.sqlite3
 *.sqlite3-*
