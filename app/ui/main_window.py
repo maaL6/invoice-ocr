@@ -381,6 +381,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         self._build_actions()
         self._build_toolbar()
+        self._build_status_indicators()
         self.statusBar().showMessage("Sẵn sàng")
         # Phiên trước có thể thoát giữa lúc OCR chạy: gỡ 'processing' mồ côi
         # để ảnh không hiển thị "Đang nhận dạng" vô thời hạn.
@@ -964,12 +965,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self.current_invoice is None:
             self.image_list.blockSignals(False)
             self._sync_image_counts()
+            self._refresh_status_indicators()
             return
         image_values = (
             images
             if images is not None
             else self.repository.list_images(self.current_invoice.id)
         )
+        self._refresh_status_indicators(image_values)
         for order, image in enumerate(image_values, start=1):
             path = self.image_service.thumbnail_path(image)
             cache_key = (image.id, image.thumbnail_relative_path or image.relative_path)
@@ -1295,6 +1298,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._schedule_review_refresh()
         self.dirty = bool(self._dirty_invoice_ids)
         self._refresh_invoice_list(self.current_invoice.id)
+        self._refresh_status_indicators()
         self.statusBar().showMessage(
             f"Đã lưu {len(targets)} hồ sơ", 3000
         )
@@ -1328,6 +1332,80 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self.invoice_combo.count() > 1:
             self.invoice_combo.setCurrentIndex(1)
         self.statusBar().showMessage("Đã xóa hồ sơ", 3000)
+
+    def _build_status_indicators(self) -> None:
+        """Tạo các chỉ báo cố định ở bên phải thanh trạng thái.
+
+        Thông báo ngắn hạn (lưu, OCR, xuất file...) vẫn dùng vùng bên trái qua
+        ``showMessage``; hai nhãn này luôn phản ánh tình trạng toàn bộ hồ sơ.
+        """
+        self.save_status_indicator = QLabel()
+        self.confirmation_status_indicator = QLabel()
+        separator = QLabel("  |  ")
+        separator.setStyleSheet("color: #8a8f98;")
+
+        status_bar = self.statusBar()
+        status_bar.addPermanentWidget(self.save_status_indicator)
+        status_bar.addPermanentWidget(separator)
+        status_bar.addPermanentWidget(self.confirmation_status_indicator)
+        self._refresh_status_indicators()
+
+    def _refresh_status_indicators(
+        self, images: list[InvoiceImage] | None = None
+    ) -> None:
+        """Đồng bộ trạng thái lưu và xác nhận ảnh của hồ sơ đang mở."""
+        if self.current_invoice is None:
+            self.save_status_indicator.setText("● Chưa có hồ sơ")
+            self.save_status_indicator.setStyleSheet("color: #8a8f98;")
+            self.confirmation_status_indicator.setText("Hồ sơ chưa có ảnh")
+            self.confirmation_status_indicator.setStyleSheet("color: #8a8f98;")
+            return
+
+        is_dirty = self.current_invoice.id in self._dirty_invoice_ids
+        if is_dirty:
+            self.save_status_indicator.setText("● Có thay đổi chưa lưu")
+            self.save_status_indicator.setStyleSheet("color: #b7791f;")
+        else:
+            self.save_status_indicator.setText("● Đã lưu")
+            self.save_status_indicator.setStyleSheet("color: #2f855a;")
+
+        image_values = (
+            images
+            if images is not None
+            else [
+                image
+                for row in range(self.image_list.count())
+                if isinstance(
+                    image := self.image_list.item(row).data(
+                        Qt.ItemDataRole.UserRole
+                    ),
+                    InvoiceImage,
+                )
+            ]
+        )
+        total = len(image_values)
+        if not total:
+            self.confirmation_status_indicator.setText("Hồ sơ chưa có ảnh")
+            self.confirmation_status_indicator.setStyleSheet("color: #8a8f98;")
+            return
+
+        confirmed = sum(
+            image.id in self._confirmed_ocr_images
+            or (
+                image.id not in self._unconfirmed_ocr_images
+                and image.ocr_status == "confirmed"
+            )
+            for image in image_values
+        )
+        remaining = total - confirmed
+        if not remaining:
+            self.confirmation_status_indicator.setText("✓ Đã xác nhận tất cả")
+            self.confirmation_status_indicator.setStyleSheet("color: #2f855a;")
+        else:
+            self.confirmation_status_indicator.setText(
+                f"◷ Còn {remaining}/{total} ảnh chưa xác nhận"
+            )
+            self.confirmation_status_indicator.setStyleSheet("color: #b7791f;")
 
     def _delete_invoices(self, invoice_ids: list[str]) -> bool:
         ids = [invoice_id for invoice_id in dict.fromkeys(invoice_ids) if invoice_id]
@@ -2227,14 +2305,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._bulk_ocr_reserve_keys = deque(available_keys[initial_key_count:])
         self._bulk_ocr_busy_keys.clear()
         self._bulk_ocr_disabled_keys.clear()
-        self._bulk_ocr_total = len(images)
+        # Chỉ đếm các ảnh thực sự cần gọi API. Ảnh có payload còn hợp lệ được
+        # dùng lại bên dưới và hiển thị bằng bộ đếm riêng, tránh tạo cảm giác
+        # chúng đang được nhận diện lại.
+        self._bulk_ocr_total = 0
         self._bulk_ocr_done = 0
         self._bulk_ocr_success = 0
         self._bulk_ocr_reused = 0
         self._bulk_ocr_errors = []
-        self._bulk_ocr_parallelism = min(
-            config.parallelism, config.key_limit, len(available_keys), len(images)
-        )
         self._bulk_ocr_key_cursor = 0
         self._set_ocr_running(True)
         self._set_bulk_ocr_controls_locked(True)
@@ -2253,12 +2331,17 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                     self._apply_bulk_canonical_result(
                         image, result, preserve_confirmed=True
                     )
-                    self._bulk_ocr_done += 1
-                    self._bulk_ocr_success += 1
                     self._bulk_ocr_reused += 1
                     continue
             self._bulk_ocr_queue.append(_BulkOcrQueueEntry(image, set()))
 
+        self._bulk_ocr_total = len(self._bulk_ocr_queue)
+        self._bulk_ocr_parallelism = min(
+            config.parallelism,
+            config.key_limit,
+            len(available_keys),
+            self._bulk_ocr_total,
+        )
         self._update_bulk_ocr_progress()
         self._pump_bulk_ocr()
 
@@ -2606,8 +2689,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             key not in self._bulk_ocr_disabled_keys for key in self._bulk_ocr_keys
         )
         self.statusBar().showMessage(
-            f"Đã xong {self._bulk_ocr_done}/{self._bulk_ocr_total}"
-            f" • đang chạy {running} • key hoạt động {active_keys}"
+            f"Đã nhận diện {self._bulk_ocr_done}/{self._bulk_ocr_total} ảnh"
+            f" • dùng lại {self._bulk_ocr_reused} • đang chạy {running}"
+            f" • key hoạt động {active_keys}"
             f" • key loại {len(self._bulk_ocr_disabled_keys)} • lỗi {errors}"
         )
 
@@ -2626,7 +2710,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._set_bulk_ocr_controls_locked(False)
         self.image_viewer.set_ocr_all_progress()
         self.statusBar().showMessage(
-            f"Nhận diện tất cả hoàn tất: {success}/{total} ảnh"
+            f"Nhận diện tất cả hoàn tất: {success}/{total} ảnh đã gửi OCR"
             f" • dùng lại {reused} • key loại {disabled_keys} • lỗi {errors}",
             8000,
         )
@@ -2953,6 +3037,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self._selected_image is not None and self._selected_image.id == image.id:
             self._selected_image = image
             self.image_viewer.set_ocr_status(image.ocr_status, image.ocr_confidence)
+        self._refresh_status_indicators()
 
     def _set_ocr_running(self, running: bool, image_id: str | None = None) -> None:
         """Khóa các nút nhận diện trong lúc một hoặc nhiều ảnh đang chạy.
@@ -3166,6 +3251,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.dirty = True
         self._update_window_title()
         self._update_current_invoice_combo_label()
+        self._refresh_status_indicators()
         self.statusBar().showMessage("Có thay đổi chưa lưu")
 
     def _can_leave_current(self) -> bool:

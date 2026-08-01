@@ -748,6 +748,37 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertEqual("review", stored.ocr_status)
         self.assertTrue(self.window.dirty)
 
+    def test_bulk_progress_excludes_images_reused_from_cache(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        result = self._success_result()
+        prepared = self.service.prepare_ocr_input(image)
+        self.repository.save_image_ocr_payload(
+            image.id,
+            original_json=result.canonical.to_json(),
+            raw_response="raw",
+            source_edit_version=prepared.image.edit_version,
+            source_ocr_input_fingerprint=prepared.image.ocr_input_fingerprint,
+        )
+        self.window._import_images([self.second_source_image])
+        self._wait_for_background()
+
+        _FakeOcrApiClient.result = result
+        gate = threading.Event()
+        _FakeOcrApiClient.gate = gate
+        self.window._request_all_ocr()
+        deadline = time.monotonic() + 1
+        while not _FakeOcrApiClient.calls and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        try:
+            self.assertEqual("Đang nhận diện 0/1", self.window.image_viewer.ocr_all_button.text())
+            self.assertIn("Đã nhận diện 0/1 ảnh • dùng lại 1", self.window.statusBar().currentMessage())
+            self.assertEqual(1, len(_FakeOcrApiClient.calls))
+        finally:
+            gate.set()
+        self._wait_for_background()
+
     def test_saving_invoice_only_confirms_explicitly_confirmed_images(self) -> None:
         image = self._prepare_invoice_with_image()
         self.window._ocr_config = self._config()

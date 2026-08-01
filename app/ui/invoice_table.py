@@ -154,6 +154,7 @@ def _format_decimal(value: Decimal) -> str:
 class InvoiceTableModel(QAbstractTableModel):
     content_changed = Signal()
     product_applied = Signal(int, object)
+    confirmation_changed = Signal()
     MINIMUM_ROWS = 18
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -580,19 +581,32 @@ class InvoiceTableModel(QAbstractTableModel):
     def confirm_row(self, row: int) -> bool:
         if not 0 <= row < len(self._items) or not self._items[row].has_content():
             return False
-        self._confirmed_item_ids.add(self._items[row].id)
+        item_id = self._items[row].id
+        if item_id not in self._confirmed_item_ids:
+            self._confirmed_item_ids.add(item_id)
+            self.confirmation_changed.emit()
         return True
 
     def confirm_all_rows(self) -> bool:
         content_ids = {item.id for item in self._items if item.has_content()}
         if not content_ids:
             return False
+        changed = not content_ids <= self._confirmed_item_ids
         self._confirmed_item_ids.update(content_ids)
+        if changed:
+            self.confirmation_changed.emit()
         return True
 
     def all_content_rows_confirmed(self) -> bool:
         content_ids = {item.id for item in self._items if item.has_content()}
         return bool(content_ids) and content_ids <= self._confirmed_item_ids
+
+    def unconfirmed_content_row_count(self) -> int:
+        """Số dòng có dữ liệu nhưng chưa được người dùng xác nhận."""
+        return sum(
+            item.has_content() and item.id not in self._confirmed_item_ids
+            for item in self._items
+        )
 
     def is_item_confirmed(self, item_id: str) -> bool:
         return item_id in self._confirmed_item_ids
@@ -1637,8 +1651,10 @@ class InvoiceTableEditor(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("tablePanel")
-        title = QLabel("Bảng phiếu xuất kho")
-        title.setObjectName("panelTitle")
+        self.title = QLabel("Bảng phiếu xuất kho")
+        self.title.setObjectName("panelTitle")
+        self.unconfirmed_count = QLabel(self)
+        self.unconfirmed_count.setObjectName("unconfirmedRowCount")
         self.lookup_button = QPushButton("Tra sản phẩm…")
         self.lookup_button.setObjectName("subtleButton")
         self.lookup_button.clicked.connect(self.product_lookup_requested.emit)
@@ -1649,7 +1665,8 @@ class InvoiceTableEditor(QFrame):
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
-        header.addWidget(title)
+        header.addWidget(self.title)
+        header.addWidget(self.unconfirmed_count)
         header.addStretch(1)
         header.addWidget(self.lookup_button)
         header.addWidget(self.confirm_button)
@@ -1662,6 +1679,8 @@ class InvoiceTableEditor(QFrame):
 
         self.model = InvoiceTableModel(self)
         self.model.content_changed.connect(self.changed)
+        self.model.content_changed.connect(self._update_unconfirmed_count)
+        self.model.confirmation_changed.connect(self._update_unconfirmed_count)
         self.table = InvoiceTableView(product_repository, self)
         self.table.setModel(self.model)
         self.table.row_confirmed.connect(self._on_row_confirmed)
@@ -1674,12 +1693,14 @@ class InvoiceTableEditor(QFrame):
         layout.addSpacing(8)
         layout.addWidget(self.table, 1)
         self.setEnabled(False)
+        self._update_unconfirmed_count()
 
     def set_invoice_items(
         self, invoice_id: str | None, items: list[InvoiceItem], image_id: str = ""
     ) -> None:
         self.setEnabled(invoice_id is not None)
         self.model.load_items(invoice_id or "", items, image_id=image_id)
+        self._update_unconfirmed_count()
 
     def invoice_items(self) -> list[InvoiceItem]:
         return self.model.editable_items()
@@ -1693,6 +1714,7 @@ class InvoiceTableEditor(QFrame):
         self.setEnabled(True)
         self.model.restore_draft(invoice_id, image_id, draft)
         self.review_status.setText(draft.review_status)
+        self._update_unconfirmed_count()
 
     def content_rows(self) -> list[tuple[int, InvoiceItem]]:
         """Snapshot (chỉ số dòng, bản sao item) cho khớp sản phẩm/đối soát."""
@@ -1726,7 +1748,20 @@ class InvoiceTableEditor(QFrame):
             self.confirmation_requested.emit()
 
     def confirm_all_rows(self) -> bool:
-        return self.model.confirm_all_rows()
+        confirmed = self.model.confirm_all_rows()
+        self._update_unconfirmed_count()
+        return confirmed
+
+    def _update_unconfirmed_count(self) -> None:
+        count = self.model.unconfirmed_content_row_count()
+        confirmed = self.model.all_content_rows_confirmed()
+        self.unconfirmed_count.setText(
+            "Đã xác nhận" if confirmed else f"{count} dòng chưa xác nhận"
+        )
+        if self.unconfirmed_count.property("confirmed") != confirmed:
+            self.unconfirmed_count.setProperty("confirmed", confirmed)
+            self.unconfirmed_count.style().unpolish(self.unconfirmed_count)
+            self.unconfirmed_count.style().polish(self.unconfirmed_count)
 
     def current_item(self) -> InvoiceItem | None:
         current = self.table.currentIndex()

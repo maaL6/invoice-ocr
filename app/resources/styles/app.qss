@@ -88,6 +88,20 @@ QLabel#panelTitle {
     color: #132235;
 }
 
+QLabel#unconfirmedRowCount {
+    color: #9a5b00;
+    background: #fff1cc;
+    border-radius: 9px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QLabel#unconfirmedRowCount[confirmed="true"] {
+    color: #176b3a;
+    background: #d9f4e3;
+}
+
 QLabel#sectionTitle {
     font-size: 14px;
     font-weight: 600;

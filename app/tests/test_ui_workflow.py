@@ -98,6 +98,20 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual("Ảnh 2/2", self.window.image_viewer.image_position.text())
 
+    def test_unconfirmed_row_count_is_shown_next_to_table_title(self) -> None:
+        self.window._create_invoice()
+        editor = self.window.editor
+        model = editor.model
+        description = model.index(0, model.column_for_key("description"))
+
+        self.assertEqual("0 dòng chưa xác nhận", editor.unconfirmed_count.text())
+        model.setData(description, "Bút bi")
+        self.assertEqual("1 dòng chưa xác nhận", editor.unconfirmed_count.text())
+
+        self.assertTrue(model.confirm_row(0))
+        self.assertEqual("Đã xác nhận", editor.unconfirmed_count.text())
+        self.assertTrue(editor.unconfirmed_count.property("confirmed"))
+
     def test_sidebar_uses_profile_dropdown_and_delete_dialog_has_no_open_buttons(self) -> None:
         first = self.window.repository.create()
         second = self.window.repository.create()
