@@ -109,7 +109,7 @@ song song và nhập/xuất toàn bộ cấu hình bằng file JSON. Các API ke
 tiếp trong `ocr_settings.json`. Prompt và schema đầu ra do ứng dụng quản lý nội bộ.
 
 Sau khi cấu hình, người dùng chỉ cần xoay ảnh nếu cần rồi bấm **Nhận diện**, hoặc
-bấm **Nhận diện tất cả** để xử lý song song các ảnh chưa có kết quả hợp lệ trong
+bấm **Nhận diện tất cả ảnh** để xử lý song song các ảnh chưa có kết quả hợp lệ trong
 hồ sơ đang mở. Mỗi API key giữ tối đa một request đang chạy; kết quả hợp lệ đã lưu
 được dùng lại và dữ liệu bảng người dùng đã sửa không bị ghi đè.
 Ứng dụng tự lưu góc xoay, phát hiện vùng giấy và tạo JPEG đầu vào; nếu không phát

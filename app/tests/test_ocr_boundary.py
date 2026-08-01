@@ -67,8 +67,7 @@ class MainWindowOcrMenuTest(unittest.TestCase):
             self.assertEqual(
                 [
                     "Tạo hồ sơ",
-                    "Mở hồ sơ",
-                    "Lưu",
+                    "Lưu hồ sơ",
                     "Xuất Excel hàng loạt…",
                     "Ẩn thanh bên",
                     "Xóa hồ sơ",

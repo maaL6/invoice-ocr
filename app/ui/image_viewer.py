@@ -302,19 +302,28 @@ class ImageViewer(QFrame):
         self.zoom_label = QLabel("100%")
         self.zoom_label.setObjectName("zoomLabel")
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.addWidget(self.title)
+        if not self._show_edit_controls:
+            title_row.addStretch(1)
+            title_row.addWidget(self.rotate_left_button)
+            title_row.addWidget(self.rotate_right_button)
+
         view_tools = QHBoxLayout()
         view_tools.setContentsMargins(0, 0, 0, 0)
-        for button in (
-            self.zoom_out_button,
-            self.zoom_in_button,
-            self.fit_button,
-            self.actual_size_button,
-            self.rotate_left_button,
-            self.rotate_right_button,
-        ):
-            view_tools.addWidget(button)
-        view_tools.addStretch(1)
-        view_tools.addWidget(self.zoom_label)
+        if self._show_edit_controls:
+            for button in (
+                self.zoom_out_button,
+                self.zoom_in_button,
+                self.fit_button,
+                self.actual_size_button,
+                self.rotate_left_button,
+                self.rotate_right_button,
+            ):
+                view_tools.addWidget(button)
+            view_tools.addStretch(1)
+            view_tools.addWidget(self.zoom_label)
 
         self.edit_button = QPushButton("Chỉnh ảnh")
         self.edit_button.setObjectName("subtleButton")
@@ -362,11 +371,11 @@ class ImageViewer(QFrame):
         self.ocr_status.setObjectName("ocrStatus")
         self.image_position = QLabel()
         self.image_position.setObjectName("mutedText")
-        self.ocr_button = QPushButton("Nhận diện")
+        self.ocr_button = QPushButton("Nhận diện ảnh hiện tại")
         self.ocr_button.setObjectName("ocrButton")
         self.ocr_button.setToolTip("Nhận dạng bảng dữ liệu từ ảnh bằng API OCR")
         self.ocr_button.clicked.connect(self.ocr_requested.emit)
-        self.ocr_all_button = QPushButton("Nhận diện tất cả")
+        self.ocr_all_button = QPushButton("Nhận diện tất cả ảnh")
         self.ocr_all_button.setObjectName("ocrButton")
         self.ocr_all_button.setToolTip(
             "Nhận dạng song song tất cả ảnh chưa có kết quả hợp lệ trong hồ sơ"
@@ -386,9 +395,10 @@ class ImageViewer(QFrame):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 16, 14, 14)
-        layout.addWidget(self.title)
-        layout.addWidget(self.caption)
-        layout.addLayout(view_tools)
+        layout.addLayout(title_row)
+        if self._show_edit_controls:
+            layout.addWidget(self.caption)
+            layout.addLayout(view_tools)
         layout.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.edit_tools)
         layout.addWidget(self.ocr_tools)
@@ -550,7 +560,7 @@ class ImageViewer(QFrame):
 
     def set_ocr_all_progress(self, done: int | None = None, total: int = 0) -> None:
         if done is None:
-            self.ocr_all_button.setText("Nhận diện tất cả")
+            self.ocr_all_button.setText("Nhận diện tất cả ảnh")
         else:
             self.ocr_all_button.setText(f"Đang nhận diện {done}/{total}")
 

@@ -19,7 +19,7 @@ from app.database.repositories import InvoiceRepository  # noqa: E402
 from app.domain.invoice import InvoiceItem  # noqa: E402
 from app.domain.product import ProductImportRow  # noqa: E402
 from app.services.image_service import ImageService  # noqa: E402
-from app.ui.main_window import MainWindow  # noqa: E402
+from app.ui.main_window import MainWindow, ProfileDeletionDialog  # noqa: E402
 from app.ui.invoice_table import (  # noqa: E402
     ProductSuggestionDelegate,
     ProductSuggestionEditor,
@@ -97,6 +97,24 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.window.image_list.setCurrentRow(1)
         self.app.processEvents()
         self.assertEqual("Ảnh 2/2", self.window.image_viewer.image_position.text())
+
+    def test_sidebar_uses_profile_dropdown_and_delete_dialog_has_no_open_buttons(self) -> None:
+        first = self.window.repository.create()
+        second = self.window.repository.create()
+        self.window._refresh_invoice_list(first.id)
+        dialog = ProfileDeletionDialog(
+            [first, second],
+            invoice_labeler=self.window._invoice_combo_text,
+            parent=self.window,
+        )
+
+        self.assertIs(self.window.invoice_combo.parent(), self.window.sidebar)
+        self.assertIsNone(self.window.rename_invoice_button.parent())
+        self.assertFalse(hasattr(self.window, "open_action"))
+        self.assertFalse(hasattr(dialog, "buttons"))
+        self.assertEqual([], dialog.checked_invoice_ids())
+        dialog._set_all(Qt.CheckState.Checked)
+        self.assertEqual([first.id, second.id], dialog.checked_invoice_ids())
 
     def test_switching_profiles_keeps_drafts_and_save_persists_all(self) -> None:
         self.window._create_invoice()
@@ -397,6 +415,21 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertFalse(self.window.invoice_info.is_collapsed())
         self.assertFalse(self.window.invoice_info.content.isHidden())
 
+    def test_compact_invoice_information_and_table_headers(self) -> None:
+        info = self.window.invoice_info
+        form = info.content.layout()
+        self.assertEqual(1, info.layout().count())
+        self.assertEqual((1, 0, 1, 3), form.getItemPosition(form.indexOf(info.document_number)))
+        self.assertEqual((1, 3, 1, 1), form.getItemPosition(form.indexOf(info.document_date)))
+        self.assertEqual((1, 4, 1, 2), form.getItemPosition(form.indexOf(info.tax_code)))
+        self.assertEqual((3, 0, 1, 3), form.getItemPosition(form.indexOf(info.seller)))
+        self.assertEqual((3, 3, 1, 3), form.getItemPosition(form.indexOf(info.address)))
+
+        table_header = self.window.editor.layout().itemAt(0).layout()
+        self.assertGreaterEqual(table_header.indexOf(self.window.editor.lookup_button), 0)
+        self.assertGreaterEqual(table_header.indexOf(self.window.editor.confirm_button), 0)
+        self.assertTrue(self.window.editor.review_status.isHidden())
+
     def test_sidebar_can_be_hidden_and_restored(self) -> None:
         self.window.show()
         self.app.processEvents()
@@ -424,7 +457,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         open_sequence = QKeySequence(QKeySequence.StandardKey.Open)
 
         self.assertEqual(open_sequence, self.window.add_image_action.shortcut())
-        self.assertTrue(self.window.open_action.shortcut().isEmpty())
+        self.assertFalse(hasattr(self.window, "open_action"))
 
     def test_row_operations_insert_remove_and_support_undo(self) -> None:
         self.window._create_invoice()
@@ -472,7 +505,15 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertTrue(viewer.view.has_image())
         self.assertTrue(viewer.ocr_button.isEnabled())
         self.assertTrue(viewer.ocr_all_button.isEnabled())
-        self.assertEqual("Nhận diện tất cả", viewer.ocr_all_button.text())
+        self.assertEqual("Nhận diện ảnh hiện tại", viewer.ocr_button.text())
+        self.assertEqual("Nhận diện tất cả ảnh", viewer.ocr_all_button.text())
+        self.assertIs(viewer.rotate_left_button.parent(), viewer)
+        self.assertIs(viewer.rotate_right_button.parent(), viewer)
+        self.assertIsNone(viewer.zoom_out_button.parent())
+        self.assertIsNone(viewer.zoom_in_button.parent())
+        self.assertIsNone(viewer.fit_button.parent())
+        self.assertIsNone(viewer.actual_size_button.parent())
+        self.assertIsNone(viewer.caption.parent())
         viewer.view.actual_size()
         viewer.view.zoom_by(1.2)
         self.assertEqual(120, viewer.view.zoom_percent())

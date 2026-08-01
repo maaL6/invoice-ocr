@@ -1639,10 +1639,6 @@ class InvoiceTableEditor(QFrame):
         self.setObjectName("tablePanel")
         title = QLabel("Bảng phiếu xuất kho")
         title.setObjectName("panelTitle")
-        hint = QLabel(
-            "Gõ tên để nhận gợi ý từ danh mục • Chọn gợi ý để điền mã, đơn vị và giá"
-        )
-        hint.setObjectName("mutedText")
         self.lookup_button = QPushButton("Tra sản phẩm…")
         self.lookup_button.setObjectName("subtleButton")
         self.lookup_button.clicked.connect(self.product_lookup_requested.emit)
@@ -1652,24 +1648,17 @@ class InvoiceTableEditor(QFrame):
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        title_group = QVBoxLayout()
-        title_group.setContentsMargins(0, 0, 0, 0)
-        title_group.setSpacing(2)
-        title_group.addWidget(title)
-        title_group.addWidget(hint)
-        self.review_status = QLabel("Tự kiểm tra sau khi nhập")
+        header.setSpacing(8)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self.lookup_button)
+        header.addWidget(self.confirm_button)
+        self.review_status = QLabel("Tự kiểm tra sau khi nhập", self)
         self.review_status.setObjectName("mutedText")
         self.review_status.setToolTip(
             "Khớp sản phẩm và đối soát được chạy tự động ở nền."
         )
-        title_group.addWidget(self.review_status)
-        header.addLayout(title_group, 1)
-        action_group = QVBoxLayout()
-        action_group.setContentsMargins(0, 0, 0, 0)
-        action_group.setSpacing(6)
-        action_group.addWidget(self.lookup_button)
-        action_group.addWidget(self.confirm_button)
-        header.addLayout(action_group)
+        self.review_status.hide()
 
         self.model = InvoiceTableModel(self)
         self.model.content_changed.connect(self.changed)

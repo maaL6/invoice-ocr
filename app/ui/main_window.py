@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -136,38 +135,31 @@ class _InvoiceWorkspaceDraft:
     active_image_id: str
 
 
-class ProfileSelectionDialog(QDialog):
+class ProfileDeletionDialog(QDialog):
     def __init__(
         self,
         invoices: list[Invoice],
         *,
-        current_invoice_id: str = "",
         invoice_labeler,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Chọn hồ sơ")
+        self.setWindowTitle("Xóa hồ sơ")
         self.resize(560, 460)
-        self._open_invoice_id = current_invoice_id
-
         hint = QLabel(
-            "Chọn một hồ sơ để mở, hoặc tick nhiều hồ sơ rồi bấm Xóa hồ sơ đã chọn."
+            "Tick một hoặc nhiều hồ sơ, sau đó bấm Xóa hồ sơ đã chọn."
         )
         hint.setWordWrap(True)
         hint.setObjectName("mutedText")
 
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.list_widget.itemDoubleClicked.connect(self._open_current_item)
         for invoice in invoices:
             item = QListWidgetItem(invoice_labeler(invoice))
             item.setData(Qt.ItemDataRole.UserRole, invoice.id)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
             self.list_widget.addItem(item)
-            if invoice.id == current_invoice_id:
-                item.setSelected(True)
-                self.list_widget.setCurrentItem(item)
 
         select_all = QPushButton("Chọn tất cả")
         select_all.clicked.connect(lambda: self._set_all(Qt.CheckState.Checked))
@@ -182,19 +174,10 @@ class ProfileSelectionDialog(QDialog):
         quick_actions.addStretch(1)
         quick_actions.addWidget(self.delete_button)
 
-        self.buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
-        )
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Mở hồ sơ")
-        self.buttons.accepted.connect(self._open_current_item)
-        self.buttons.rejected.connect(self.reject)
-
         layout = QVBoxLayout(self)
         layout.addWidget(hint)
         layout.addLayout(quick_actions)
         layout.addWidget(self.list_widget, 1)
-        layout.addWidget(self.buttons)
 
     def _set_all(self, state: Qt.CheckState) -> None:
         for row in range(self.list_widget.count()):
@@ -207,18 +190,6 @@ class ProfileSelectionDialog(QDialog):
             if (item := self.list_widget.item(row)).checkState()
             == Qt.CheckState.Checked
         ]
-
-    def open_invoice_id(self) -> str:
-        return self._open_invoice_id
-
-    def _open_current_item(self) -> None:
-        item = self.list_widget.currentItem()
-        if item is None:
-            return
-        self._open_invoice_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
-        if self._open_invoice_id:
-            self.accept()
-
 
 def _mean_ocr_confidence(rows: tuple[OcrTableRow, ...]) -> float | None:
     """Trung bình confidence của các dòng có confidence; None nếu không có."""
@@ -305,9 +276,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         )
         self.invoice_combo.setFixedHeight(34)
         self.invoice_combo.currentIndexChanged.connect(self._invoice_selected)
-        self.current_invoice_label = QLabel("Chưa chọn hồ sơ")
-        self.current_invoice_label.setObjectName("currentInvoiceLabel")
-        self.current_invoice_label.setWordWrap(True)
         self.rename_invoice_button = QPushButton("Đổi tên")
         self.rename_invoice_button.setObjectName("renameInvoiceButton")
         self.rename_invoice_button.setToolTip("Đổi tên hồ sơ đang chọn")
@@ -445,8 +413,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         profile_selector = QHBoxLayout()
         profile_selector.setContentsMargins(0, 0, 0, 0)
         profile_selector.setSpacing(6)
-        profile_selector.addWidget(self.current_invoice_label, 1)
-        profile_selector.addWidget(self.rename_invoice_button)
+        profile_selector.addWidget(self.invoice_combo, 1)
         self.image_title = QLabel("Ảnh đính kèm (0)")
         self.image_title.setObjectName("sectionTitle")
         image_header = QHBoxLayout()
@@ -486,12 +453,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.new_action.setShortcut(QKeySequence.StandardKey.New)
         self.new_action.triggered.connect(self._create_invoice)
 
-        self.open_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon), "Mở hồ sơ", self
-        )
-        self.open_action.setText("Chọn hồ sơ")
-        self.open_action.triggered.connect(self._open_profile_selection_dialog)
-
         self.toggle_sidebar_action = QAction("Ẩn thanh bên", self)
         self.toggle_sidebar_action.setCheckable(True)
         self.toggle_sidebar_action.setChecked(True)
@@ -505,7 +466,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.add_image_action.triggered.connect(self._choose_images)
 
         self.save_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton), "Lưu", self
+            style.standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton), "Lưu hồ sơ", self
         )
         self.save_action.setShortcut(QKeySequence.StandardKey.Save)
         self.save_action.triggered.connect(self._save_current)
@@ -514,7 +475,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             style.standardIcon(QStyle.StandardPixmap.SP_TrashIcon), "Xóa hồ sơ", self
         )
         self.delete_action.setShortcut(QKeySequence("Ctrl+Delete"))
-        self.delete_action.triggered.connect(self._delete_current)
+        self.delete_action.triggered.connect(self._open_profile_deletion_dialog)
 
         self.catalog_action = QAction("Danh mục sản phẩm", self)
         self.catalog_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
@@ -552,7 +513,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         toolbar.setIconSize(QSize(20, 20))
         toolbar.addAction(self.new_action)
-        toolbar.addAction(self.open_action)
         toolbar.addAction(self.save_action)
         toolbar.addAction(self.export_action)
         toolbar.addAction(self.toggle_sidebar_action)
@@ -911,7 +871,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.invoice_combo.blockSignals(False)
         self._changing_selection = False
         self.rename_invoice_button.setEnabled(selected_index > 0)
-        self._sync_current_invoice_label()
         if not invoices:
             self._clear_workspace()
 
@@ -922,13 +881,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if index >= 0:
             invoice = self.repository.get(self.current_invoice.id) or self.current_invoice
             self.invoice_combo.setItemText(index, self._invoice_combo_text(invoice))
-        self._sync_current_invoice_label()
-
-    def _sync_current_invoice_label(self) -> None:
-        if self.current_invoice is None:
-            self.current_invoice_label.setText("Chưa chọn hồ sơ")
-            return
-        self.current_invoice_label.setText(self._invoice_combo_text(self.current_invoice))
 
     def _rename_selected_invoice(self) -> None:
         invoice_id = self.current_invoice.id if self.current_invoice is not None else ""
@@ -1267,7 +1219,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._schedule_review_refresh()
         self.dirty = bool(self._dirty_invoice_ids)
         self._update_window_title()
-        self._sync_current_invoice_label()
         self._refresh_images(images=images)
         self.statusBar().showMessage("Đã mở hồ sơ", 2500)
         return True
@@ -1415,7 +1366,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._refresh_invoice_list()
         if current_deleted and self.invoice_combo.count() > 1:
             self.invoice_combo.setCurrentIndex(1)
-        self._sync_current_invoice_label()
         return True
 
     def _choose_images(self) -> None:
@@ -1785,9 +1735,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
     def _set_image_edit_locked(self, locked: bool) -> None:
         self.invoice_combo.setEnabled(not locked)
-        self.rename_invoice_button.setEnabled(
-            not locked and bool(self.invoice_combo.currentData())
-        )
         self.image_list.setEnabled(not locked)
         self.select_images_button.setEnabled(not locked)
         self.add_image_button.setEnabled(not locked)
@@ -1796,7 +1743,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.image_date_input.setEnabled(not locked and self._selected_image is not None)
         self.image_note_input.setEnabled(not locked and self._selected_image is not None)
         self.new_action.setEnabled(not locked)
-        self.open_action.setEnabled(not locked)
         self.add_image_action.setEnabled(not locked)
         self.delete_action.setEnabled(not locked)
 
@@ -2321,14 +2267,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         enabled = not locked
         for widget in (
             self.invoice_combo,
-            self.rename_invoice_button,
             self.add_image_button,
             self.remove_image_button,
         ):
             widget.setEnabled(enabled)
         for action in (
             self.new_action,
-            self.open_action,
             self.add_image_action,
             self.delete_action,
             self.export_action,
@@ -3143,16 +3087,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self.current_invoice:
             self._refresh_invoice_list(self.current_invoice.id)
 
-    def _open_profile_selection_dialog(self) -> None:
+    def _open_profile_deletion_dialog(self) -> None:
         self._cache_current_workspace()
         invoices = self.repository.list_all()
         if not invoices:
-            QMessageBox.information(self, "Chọn hồ sơ", "Chưa có hồ sơ để mở.")
+            QMessageBox.information(self, "Xóa hồ sơ", "Chưa có hồ sơ để xóa.")
             return
-        current_id = self.current_invoice.id if self.current_invoice is not None else ""
-        dialog = ProfileSelectionDialog(
+        dialog = ProfileDeletionDialog(
             invoices,
-            current_invoice_id=current_id,
             invoice_labeler=self._invoice_combo_text,
             parent=self,
         )
@@ -3181,11 +3123,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.statusBar().showMessage(f"Đã xóa {len(checked_ids)} hồ sơ", 3000)
 
         dialog.delete_button.clicked.connect(delete_checked)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            invoice_id = dialog.open_invoice_id()
-            if invoice_id:
-                self._load_invoice(invoice_id)
-                self._refresh_invoice_list(invoice_id)
+        dialog.exec()
 
     def _focus_invoice_list(self) -> None:
         if not self.sidebar.isVisible():
@@ -3298,7 +3236,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.image_viewer.clear()
         self._sync_image_counts()
         self._load_image_metadata(None)
-        self._sync_current_invoice_label()
         self._update_window_title()
 
     def _update_window_title(self) -> None:

@@ -7,7 +7,6 @@ from PySide6.QtWidgets import (
     QDateEdit,
     QFrame,
     QGridLayout,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
     QSizePolicy,
@@ -34,19 +33,10 @@ class InvoiceEditor(QFrame):
 
         self.toggle_button = QToolButton()
         self.toggle_button.setObjectName("sectionToggle")
-        self.toggle_button.setText("Thông tin chung")
+        self.toggle_button.setText("")
         self.toggle_button.setArrowType(Qt.ArrowType.DownArrow)
         self.toggle_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toggle_button.clicked.connect(self.toggle_collapsed)
-
-        hint = QLabel("Ctrl+S để lưu")
-        hint.setObjectName("mutedText")
-
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.addWidget(self.toggle_button)
-        header.addStretch(1)
-        header.addWidget(hint)
 
         self.document_number = QLineEdit()
         self.document_number.setPlaceholderText("Ví dụ: Hồ sơ xuất kho Quý 2")
@@ -64,22 +54,21 @@ class InvoiceEditor(QFrame):
         self.content = QWidget()
         self.content.setObjectName("invoiceInfoContent")
         form = QGridLayout(self.content)
-        form.setContentsMargins(0, 8, 0, 0)
+        form.setContentsMargins(0, 0, 0, 0)
         form.setHorizontalSpacing(8)
         form.setVerticalSpacing(4)
-        for column in range(4):
+        for column in range(6):
             form.setColumnStretch(column, 1)
 
-        self._add_field(form, 0, 0, "Tên hồ sơ", self.document_number, 2)
-        self._add_field(form, 0, 2, "Ngày hóa đơn", self.document_date)
-        self._add_field(form, 1, 0, "Tên đơn vị", self.seller, 2)
-        self._add_field(form, 1, 2, "Mã số thuế", self.tax_code)
-        self._add_field(form, 2, 0, "Địa chỉ", self.address, 3)
+        self._add_field(form, 0, 0, "Tên hồ sơ", self.document_number, 3)
+        self._add_field(form, 0, 3, "Ngày hóa đơn", self.document_date)
+        self._add_field(form, 0, 4, "Mã số thuế", self.tax_code, 2)
+        self._add_field(form, 1, 0, "Tên đơn vị", self.seller, 3)
+        self._add_field(form, 1, 3, "Địa chỉ", self.address, 3)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 12)
         layout.setSpacing(0)
-        layout.addLayout(header)
         layout.addWidget(self.content)
 
         for widget in (
