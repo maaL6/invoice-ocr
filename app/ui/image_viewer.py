@@ -371,11 +371,11 @@ class ImageViewer(QFrame):
         self.ocr_status.setObjectName("ocrStatus")
         self.image_position = QLabel()
         self.image_position.setObjectName("mutedText")
-        self.ocr_button = QPushButton("Nhận diện ảnh hiện tại")
+        self.ocr_button = QPushButton("Nhận diện ảnh")
         self.ocr_button.setObjectName("ocrButton")
         self.ocr_button.setToolTip("Nhận dạng bảng dữ liệu từ ảnh bằng API OCR")
         self.ocr_button.clicked.connect(self.ocr_requested.emit)
-        self.ocr_all_button = QPushButton("Nhận diện tất cả ảnh")
+        self.ocr_all_button = QPushButton("Nhận diện tất cả")
         self.ocr_all_button.setObjectName("ocrButton")
         self.ocr_all_button.setToolTip(
             "Nhận dạng song song tất cả ảnh chưa có kết quả hợp lệ trong hồ sơ"
