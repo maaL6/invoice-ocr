@@ -353,8 +353,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         profile_selector.setSpacing(6)
         profile_selector.addWidget(self.invoice_combo, 1)
         profile_selector.addWidget(self.rename_invoice_button)
-        image_title = QLabel("Ảnh đính kèm")
-        image_title.setObjectName("sectionTitle")
+        self.image_title = QLabel("Ảnh đính kèm (0)")
+        self.image_title.setObjectName("sectionTitle")
         drop_hint = QLabel("Có thể kéo ảnh vào cửa sổ")
         drop_hint.setObjectName("mutedText")
 
@@ -369,7 +369,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         layout.addSpacing(4)
         layout.addLayout(profile_selector)
         layout.addSpacing(10)
-        layout.addWidget(image_title)
+        layout.addWidget(self.image_title)
         layout.addWidget(drop_hint)
         layout.addSpacing(4)
         layout.addWidget(self.image_list, 1)
@@ -887,6 +887,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         lines.append(f"{order:02d} • {status}")
         return "\n".join(lines)
 
+    def _sync_image_counts(self) -> None:
+        total = self.image_list.count()
+        self.image_title.setText(f"Ảnh đính kèm ({total})")
+        current = self.image_list.currentRow() + 1 if total else 0
+        self.image_viewer.set_image_position(current, total)
+
     def _refresh_images(
         self,
         select_first: bool = True,
@@ -897,6 +903,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.image_viewer.clear()
         if self.current_invoice is None:
             self.image_list.blockSignals(False)
+            self._sync_image_counts()
             return
         image_values = (
             images
@@ -928,6 +935,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             item.setToolTip("\n".join(details))
             self.image_list.addItem(item)
         self.image_list.blockSignals(False)
+        self._sync_image_counts()
         if select_first and self.image_list.count():
             self.image_list.setCurrentRow(0)
         elif not self.image_list.count():
@@ -1016,6 +1024,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             if isinstance(image, InvoiceImage):
                 image.display_order = row
                 item.setText(self._image_list_text(image, row + 1))
+        self._sync_image_counts()
 
     @staticmethod
     def _image_name_sort_key(item: QListWidgetItem) -> tuple[object, ...]:
@@ -1340,12 +1349,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if current is None:
             self._selected_image = None
             self.image_viewer.clear()
+            self._sync_image_counts()
             self._load_image_metadata(None)
             return
         image = current.data(Qt.ItemDataRole.UserRole)
         if not isinstance(image, InvoiceImage):
             return
         self._selected_image = image
+        self._sync_image_counts()
         self._load_image_metadata(image)
         schedule_review = True
         if self.current_invoice and image.id != self._active_image_id:
@@ -3014,6 +3025,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._clear_review_results()
         self.image_list.clear()
         self.image_viewer.clear()
+        self._sync_image_counts()
         self._load_image_metadata(None)
         self._update_window_title()
 

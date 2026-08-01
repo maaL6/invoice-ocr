@@ -360,6 +360,8 @@ class ImageViewer(QFrame):
 
         self.ocr_status = QLabel(OCR_STATUS_LABELS["pending"])
         self.ocr_status.setObjectName("ocrStatus")
+        self.image_position = QLabel()
+        self.image_position.setObjectName("mutedText")
         self.ocr_button = QPushButton("Nhận diện")
         self.ocr_button.setObjectName("ocrButton")
         self.ocr_button.setToolTip("Nhận dạng bảng dữ liệu từ ảnh bằng API OCR")
@@ -376,6 +378,7 @@ class ImageViewer(QFrame):
         ocr_tools.setContentsMargins(0, 0, 0, 0)
         ocr_tools.addWidget(QLabel("Trạng thái:"))
         ocr_tools.addWidget(self.ocr_status)
+        ocr_tools.addWidget(self.image_position)
         ocr_tools.addStretch(1)
         ocr_tools.addWidget(self.ocr_button)
         ocr_tools.addWidget(self.ocr_all_button)
@@ -517,6 +520,11 @@ class ImageViewer(QFrame):
         self.ocr_status.style().unpolish(self.ocr_status)
         self.ocr_status.style().polish(self.ocr_status)
 
+    def set_image_position(self, current: int = 0, total: int = 0) -> None:
+        self.image_position.setText(
+            f"Ảnh {current}/{total}" if current > 0 and total > 0 else ""
+        )
+
     def clear(self) -> None:
         self.set_edit_mode(False)
         self._pixmap = QPixmap()
@@ -524,6 +532,7 @@ class ImageViewer(QFrame):
         self.view.clear_image("Chưa có ảnh")
         self.caption.setText(self._empty_caption)
         self.set_ocr_status("pending")
+        self.set_image_position()
         self._set_tools_enabled(False)
 
     def minimumSizeHint(self) -> QSize:

@@ -82,6 +82,22 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual(1, self.window.image_list.count())
         self.assertEqual("HD-CHUA-LUU", self.window.invoice_info.document_number.text())
 
+    def test_image_count_and_selected_position_are_displayed(self) -> None:
+        self.window._create_invoice()
+        self.assertEqual("Ảnh đính kèm (0)", self.window.image_title.text())
+        self.assertEqual("", self.window.image_viewer.image_position.text())
+
+        second_image = self.source_image.with_name("hoa-don-2.png")
+        self.assertTrue(QImage(str(self.source_image)).save(str(second_image)))
+        self.window._import_images([self.source_image, second_image])
+        self._wait_for_background()
+
+        self.assertEqual("Ảnh đính kèm (2)", self.window.image_title.text())
+        self.assertEqual("Ảnh 1/2", self.window.image_viewer.image_position.text())
+        self.window.image_list.setCurrentRow(1)
+        self.app.processEvents()
+        self.assertEqual("Ảnh 2/2", self.window.image_viewer.image_position.text())
+
     def test_switching_profiles_keeps_drafts_and_save_persists_all(self) -> None:
         self.window._create_invoice()
         first_id = self.window.current_invoice.id
