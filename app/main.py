@@ -21,9 +21,14 @@ def resolve_data_dir() -> Path:
 
 
 def load_stylesheet(app: QApplication) -> None:
-    style_path = Path(__file__).parent / "resources" / "styles" / "app.qss"
-    if style_path.is_file():
-        app.setStyleSheet(style_path.read_text(encoding="utf-8"))
+    source_root = Path(__file__).resolve().parent
+    # Khi chạy từ source, tài nguyên nằm cạnh main.py trong app/. PyInstaller
+    # đặt entry point ở _internal nhưng vẫn giữ dữ liệu ở _internal/app/.
+    for root in (source_root, source_root / "app"):
+        style_path = root / "resources" / "styles" / "app.qss"
+        if style_path.is_file():
+            app.setStyleSheet(style_path.read_text(encoding="utf-8"))
+            return
 
 
 def create_main_window(data_dir: Path | None = None) -> MainWindow:
@@ -39,8 +44,10 @@ def create_main_window(data_dir: Path | None = None) -> MainWindow:
 def main() -> int:
     app = QApplication(sys.argv)
     app.setOrganizationName("InternalTools")
+    # Giữ application name nội bộ để không làm mất dữ liệu/alias đã lưu khi
+    # đổi tên hiển thị của sản phẩm.
     app.setApplicationName("InvoiceManager")
-    app.setApplicationDisplayName("Quản lý hóa đơn")
+    app.setApplicationDisplayName("Phần Mềm Xuất Kho")
     load_stylesheet(app)
     try:
         window = create_main_window()

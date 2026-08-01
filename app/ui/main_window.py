@@ -260,7 +260,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._image_import_pending = False
         self._syncing_image_metadata = False
 
-        self.setWindowTitle("Quản lý hóa đơn")
+        self.setWindowTitle("Phần Mềm Xuất Kho")
         self.setMinimumSize(1200, 680)
         self.resize(1600, 880)
         self.setAcceptDrops(True)
@@ -3344,7 +3344,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._update_window_title()
 
     def _update_window_title(self) -> None:
-        title = "Quản lý hóa đơn"
+        title = "Phần Mềm Xuất Kho"
         if self.current_invoice:
             label = (
                 self.invoice_info.document_number.text().strip()
