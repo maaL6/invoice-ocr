@@ -444,7 +444,7 @@ class OcrLabUiTest(unittest.TestCase):
         self.assertEqual(1, match_rows.call_count)
         _template, exported_path, rows, metadata = exporter.calls[0]
         self.assertEqual(
-            Path(self.temporary.name) / "previous-export (2).xlsx",
+            (Path(self.temporary.name) / "previous-export (2).xlsx").resolve(),
             exported_path,
         )
         self.assertEqual(1, len(rows))

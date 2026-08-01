@@ -87,12 +87,12 @@ class InvoiceExcelExportTest(unittest.TestCase):
                 base = Path(temporary) / "bang-chot.xlsx"
                 base.touch()
                 self.assertEqual(
-                    Path(temporary) / "bang-chot (2).xlsx",
+                    (Path(temporary) / "bang-chot (2).xlsx").resolve(),
                     next_available_export_path(base),
                 )
                 (Path(temporary) / "bang-chot (2).xlsx").touch()
                 self.assertEqual(
-                    Path(temporary) / "bang-chot (3).xlsx",
+                    (Path(temporary) / "bang-chot (3).xlsx").resolve(),
                     next_available_export_path(Path(temporary) / "bang-chot (2).xlsx"),
                 )
 
