@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QSize, QTimer, Qt
+from PySide6.QtCore import QDate, QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -310,7 +310,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.sort_images_button.setObjectName("subtleButton")
         self.sort_images_button.clicked.connect(self._sort_images_by_name)
         self.image_date_input = QLineEdit()
-        self.image_date_input.setPlaceholderText("Ngày của ảnh (không bắt buộc): dd.mm.yyyy")
+        self.image_date_input.setPlaceholderText(
+            "Ngày của ảnh (không bắt buộc): dd/mm/yyyy hoặc ddmmyyyy"
+        )
+        self.image_date_input.textEdited.connect(self._format_compact_image_date)
         self.image_date_input.editingFinished.connect(self._save_selected_image_metadata)
         self.image_note_input = QLineEdit()
         self.image_note_input.setPlaceholderText("Ghi chú của ảnh (không bắt buộc)")
@@ -1021,7 +1024,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
     def _save_selected_image_metadata(self) -> None:
         if self._syncing_image_metadata or self._selected_image is None:
             return
-        document_date = self.image_date_input.text().strip()
+        document_date = self._normalized_image_date(self.image_date_input.text())
+        if document_date != self.image_date_input.text():
+            self.image_date_input.setText(document_date)
         note_text = self.image_note_input.text().strip()
         if (
             document_date == self._selected_image.document_date
@@ -1056,6 +1061,20 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                         )
                     )
                     break
+
+    @staticmethod
+    def _normalized_image_date(text: str) -> str:
+        """Đổi ngày gõ liền theo ddMMyyyy thành định dạng dễ đọc dd/MM/yyyy."""
+        value = text.strip()
+        if len(value) != 8 or not value.isdigit():
+            return value
+        date = QDate.fromString(value, "ddMMyyyy")
+        return date.toString("dd/MM/yyyy") if date.isValid() else value
+
+    def _format_compact_image_date(self, text: str) -> None:
+        formatted = self._normalized_image_date(text)
+        if formatted != text:
+            self.image_date_input.setText(formatted)
 
     def _load_image_metadata(self, image: InvoiceImage | None) -> None:
         self._syncing_image_metadata = True

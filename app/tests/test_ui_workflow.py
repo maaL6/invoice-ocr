@@ -323,6 +323,18 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("Kho A", images[0].note_text)
         self.assertEqual("Kho B", images[1].note_text)
 
+    def test_compact_image_date_is_formatted_before_saving(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+
+        self.window.image_date_input.setText("02112026")
+        self.window._save_selected_image_metadata()
+
+        self.assertEqual("02/11/2026", self.window.image_date_input.text())
+        image = self.window.repository.list_images(self.window.current_invoice.id)[0]
+        self.assertEqual("02/11/2026", image.document_date)
+
     def test_each_profile_shows_only_its_own_images(self) -> None:
         self.window._create_invoice()
         first_invoice_id = self.window.current_invoice.id
