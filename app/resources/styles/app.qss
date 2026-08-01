@@ -142,6 +142,14 @@ QPushButton#renameInvoiceButton {
     padding: 7px 9px;
 }
 
+QLabel#currentInvoiceLabel {
+    background: #f9fafb;
+    color: #203247;
+    border: 1px solid #dfe5eb;
+    border-radius: 6px;
+    padding: 7px 8px;
+}
+
 QListWidget#imageList {
     padding: 2px;
 }
