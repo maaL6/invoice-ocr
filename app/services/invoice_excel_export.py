@@ -276,15 +276,15 @@ class InvoiceExcelExportService:
         company_address = metadata.company_address.strip()
         tax_id = normalize_tax_id(metadata.tax_id)
         if company_name:
-            sheet.Cells(15, 1).Value = company_name
+            sheet.Cells(6, 1).Value = company_name
         if company_address:
-            sheet.Cells(16, 1).Value = company_address
+            sheet.Cells(7, 1).Value = company_address
         if tax_id:
-            sheet.Cells(17, 3).NumberFormat = "@"
-            sheet.Cells(17, 3).Value = tax_id
-        sheet.Cells(18, 5).NumberFormat = "@"
-        sheet.Cells(18, 5).Value = format_file_creation_date(metadata.created_date)
-        sheet.Range("A15:I17").Font.Bold = True
+            sheet.Cells(8, 3).NumberFormat = "@"
+            sheet.Cells(8, 3).Value = tax_id
+        sheet.Cells(9, 5).NumberFormat = "@"
+        sheet.Cells(9, 5).Value = format_file_creation_date(metadata.created_date)
+        sheet.Range("A6:I8").Font.Bold = True
 
     def _find_summary_rows(self, sheet: object, header_row: int) -> tuple[int, int, int]:
         last_row = int(sheet.Cells(sheet.Rows.Count, 2).End(-4162).Row)

@@ -371,21 +371,22 @@ class ImageViewer(QFrame):
         self.ocr_status.setObjectName("ocrStatus")
         self.image_position = QLabel()
         self.image_position.setObjectName("mutedText")
-        self.ocr_button = QPushButton("Nhận diện ảnh")
+        self.ocr_button = QPushButton("Ảnh này")
         self.ocr_button.setObjectName("ocrButton")
         self.ocr_button.setToolTip("Nhận dạng bảng dữ liệu từ ảnh bằng API OCR")
         self.ocr_button.clicked.connect(self.ocr_requested.emit)
-        self.ocr_all_button = QPushButton("Nhận diện tất cả")
+        self.ocr_all_button = QPushButton("Tất cả")
         self.ocr_all_button.setObjectName("ocrButton")
         self.ocr_all_button.setToolTip(
             "Nhận dạng song song tất cả ảnh chưa có kết quả hợp lệ trong hồ sơ"
         )
         self.ocr_all_button.clicked.connect(self.ocr_all_requested.emit)
 
+        self.status_title_label = QLabel("Trạng thái:")
         self.ocr_tools = QWidget()
         ocr_tools = QHBoxLayout(self.ocr_tools)
         ocr_tools.setContentsMargins(0, 0, 0, 0)
-        ocr_tools.addWidget(QLabel("Trạng thái:"))
+        ocr_tools.addWidget(self.status_title_label)
         ocr_tools.addWidget(self.ocr_status)
         ocr_tools.addWidget(self.image_position)
         ocr_tools.addStretch(1)
@@ -558,9 +559,14 @@ class ImageViewer(QFrame):
         self.ocr_button.setEnabled(not locked and not self._pixmap.isNull())
         self.ocr_all_button.setEnabled(not locked and not self._pixmap.isNull())
 
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "status_title_label"):
+            self.status_title_label.setVisible(event.size().width() >= 360)
+
     def set_ocr_all_progress(self, done: int | None = None, total: int = 0) -> None:
         if done is None:
-            self.ocr_all_button.setText("Nhận diện tất cả ảnh")
+            self.ocr_all_button.setText("Tất cả")
         else:
             self.ocr_all_button.setText(f"Đang nhận diện {done}/{total}")
 
