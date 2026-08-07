@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 import re
+import time
 
 from app.services.invoice_business_engine import InvoiceAuditResult, decimal_json
 
@@ -90,11 +91,25 @@ class InvoiceExcelExportService:
 
         try:
             import pythoncom
+            import pywintypes
             import win32com.client
         except ImportError as error:
             raise RuntimeError(
                 "Máy cần Microsoft Excel và pywin32 để đọc template .xls cũ."
             ) from error
+
+        def com_retry(func, max_retries=10, delay=0.2):
+            for attempt in range(max_retries):
+                try:
+                    return func()
+                except pywintypes.com_error as err:
+                    if (
+                        getattr(err, "hresult", None) in (-2147418111, -2147417846)
+                        and attempt < max_retries - 1
+                    ):
+                        time.sleep(delay)
+                        continue
+                    raise
 
         excel = workbook = None
         pythoncom.CoInitialize()
@@ -102,8 +117,19 @@ class InvoiceExcelExportService:
             excel = win32com.client.DispatchEx("Excel.Application")
             excel.Visible = False
             excel.DisplayAlerts = False
-            workbook = excel.Workbooks.Open(str(template), 0, True)
-            workbook.SaveAs(str(output), FileFormat=file_format)
+            excel.ScreenUpdating = False
+            excel.EnableEvents = False
+            excel.Interactive = False
+
+            workbook = com_retry(
+                lambda: excel.Workbooks.Open(
+                    Filename=str(template),
+                    UpdateLinks=0,
+                    ReadOnly=True,
+                    IgnoreReadOnlyRecommended=True,
+                )
+            )
+            com_retry(lambda: workbook.SaveAs(str(output), FileFormat=file_format))
             sheet, header_row = self._find_target_sheet(workbook)
             self._write_export_metadata(sheet, export_metadata)
             subtotal_row, _vat_row, grand_total_row = self._find_summary_rows(
@@ -125,9 +151,11 @@ class InvoiceExcelExportService:
 
             # Chèn dòng thật sự ngay trước khối Tổng/VAT để mọi nội dung phía dưới
             # được đẩy xuống, tuyệt đối không ghi đè các dòng tổng hay phần ký tên.
-            sheet.Rows(f"{start_row}:{start_row + len(rows) - 1}").Insert(
-                Shift=-4121,
-                CopyOrigin=0,
+            com_retry(
+                lambda: sheet.Rows(f"{start_row}:{start_row + len(rows) - 1}").Insert(
+                    Shift=-4121,
+                    CopyOrigin=0,
+                )
             )
 
             # Template trống đặt khối Tổng/VAT ngay dưới hàng tiêu đề nên không có
@@ -144,8 +172,8 @@ class InvoiceExcelExportService:
                 target_row = start_row + offset
                 source = sheet.Range(f"A{style_source_row}:I{style_source_row}")
                 target = sheet.Range(f"A{target_row}:I{target_row}")
-                source.Copy()
-                target.PasteSpecial(Paste=-4122)
+                com_retry(lambda: source.Copy())
+                com_retry(lambda: target.PasteSpecial(Paste=-4122))
                 target.RowHeight = source.RowHeight
                 if not has_product_style_row:
                     self._convert_summary_style_to_product_style(sheet, target_row)
@@ -180,12 +208,19 @@ class InvoiceExcelExportService:
             sheet.Cells(grand_total_row, 6).Formula = (
                 f"=SUM(F{subtotal_row}:F{vat_row})"
             )
-            workbook.Application.CalculateFull()
-            workbook.Save()
-            workbook.Close(SaveChanges=True)
+            com_retry(lambda: workbook.Application.CalculateFull())
+            com_retry(lambda: workbook.Save())
+            com_retry(lambda: workbook.Close(SaveChanges=True))
             workbook = None
             return output
         except Exception as error:
+            if isinstance(error, pywintypes.com_error) and getattr(
+                error, "hresult", None
+            ) in (-2147418111, -2147417846):
+                raise RuntimeError(
+                    "Không thể xuất file Excel: Excel đang bận hoặc có cửa sổ thông báo ẩn. "
+                    "Vui lòng đóng tất cả file Excel trong Task Manager và thử lại."
+                ) from error
             raise RuntimeError(f"Không thể xuất file Excel: {error}") from error
         finally:
             if workbook is not None:
@@ -194,6 +229,10 @@ class InvoiceExcelExportService:
                 except Exception:
                     pass
             if excel is not None:
+                try:
+                    excel.Interactive = True
+                except Exception:
+                    pass
                 try:
                     excel.Quit()
                 except Exception:
