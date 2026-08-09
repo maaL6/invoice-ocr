@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import sys
 from pathlib import Path
 
@@ -8,8 +9,12 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.database.connection import Database
 from app.database.repositories import InvoiceRepository
+from app.logging_config import configure_logging
 from app.services.image_service import ImageService
 from app.ui.main_window import MainWindow
+
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_data_dir() -> Path:
@@ -47,6 +52,11 @@ def create_main_window(data_dir: Path | None = None) -> MainWindow:
 
 
 def main() -> int:
+    logging_error: Exception | None = None
+    try:
+        configure_logging()
+    except Exception as error:
+        logging_error = error
     app = QApplication(sys.argv)
     app.setOrganizationName("InternalTools")
     # Giữ application name nội bộ để không làm mất dữ liệu/alias đã lưu khi
@@ -54,13 +64,24 @@ def main() -> int:
     app.setApplicationName("InvoiceManager")
     app.setApplicationDisplayName("Phần Mềm Xuất Kho")
     load_stylesheet(app)
+    if logging_error is not None:
+        QMessageBox.warning(
+            None,
+            "Không thể tạo file log",
+            "Phần mềm không thể tạo thư mục 'logs' cạnh file chạy:\n"
+            f"{logging_error}",
+        )
     try:
         window = create_main_window()
     except Exception as error:
+        logger.exception("application.startup_failed exception_type=%s", type(error).__name__)
         QMessageBox.critical(None, "Không thể khởi động", f"Không thể chuẩn bị dữ liệu ứng dụng:\n{error}")
         return 1
+    logger.info("application.started entrypoint=invoice-manager")
     window.show()
-    return app.exec()
+    exit_code = app.exec()
+    logger.info("application.stopped entrypoint=invoice-manager exit_code=%d", exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

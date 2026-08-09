@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import sys
 from pathlib import Path
 
@@ -8,9 +9,13 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.database.connection import Database
 from app.database.product_repository import ProductRepository
+from app.logging_config import configure_logging
 from app.ocr_lab.main_window import OcrLabWindow
 from app.ocr_lab.profile_store import ApiProfileStore
 from app.ocr_lab.session_store import OcrSessionStore
+
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_ocr_lab_data_dir() -> Path:
@@ -43,14 +48,27 @@ def create_ocr_lab_window(data_dir: Path | None = None) -> OcrLabWindow:
 
 
 def main() -> int:
+    logging_error: Exception | None = None
+    try:
+        configure_logging()
+    except Exception as error:
+        logging_error = error
     app = QApplication(sys.argv)
     app.setOrganizationName("InternalTools")
     app.setApplicationName("OcrApiLab")
     app.setApplicationDisplayName("OCR API Lab — Bảng vật tư")
     load_stylesheet(app)
+    if logging_error is not None:
+        QMessageBox.warning(
+            None,
+            "Không thể tạo file log",
+            "Phần mềm không thể tạo thư mục 'logs' cạnh file chạy:\n"
+            f"{logging_error}",
+        )
     try:
         window = create_ocr_lab_window()
     except Exception as error:
+        logger.exception("application.startup_failed exception_type=%s", type(error).__name__)
         QMessageBox.critical(
             None,
             "Không thể khởi động OCR API Lab",
@@ -65,7 +83,10 @@ def main() -> int:
     ]
     if initial_images:
         window.add_images(initial_images)
-    return app.exec()
+    logger.info("application.started entrypoint=ocr-api-lab")
+    exit_code = app.exec()
+    logger.info("application.stopped entrypoint=ocr-api-lab exit_code=%d", exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

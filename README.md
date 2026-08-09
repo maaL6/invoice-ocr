@@ -81,8 +81,9 @@ cho sản phẩm chưa có. Mỗi dòng được kiểm tra số lượng × đ�
 - Có thể đưa ảnh lên/xuống hoặc sắp xếp tự nhiên theo tên file; thứ tự này được lưu
   và cũng là thứ tự hóa đơn khi xuất Excel.
 - Ảnh có dấu `●` đã OCR; dấu `✓` đã được lưu vào phiên tổng hợp.
-- Nút **Xuất file Excel…** luôn tạo một bản `.xlsx` mới từ template
-  `data/template xuất kho.xls` và không ghi đè template. Dòng sản phẩm
+- Nút **Xuất file Excel…** luôn tạo một bản `.xlsx` mới trực tiếp bằng `openpyxl`
+  từ template `data/template xuất kho.xlsx` và không ghi đè template. Máy khách
+  không cần cài Microsoft Excel để xuất file. Dòng sản phẩm
   mới được chèn ngay trước khối Tổng/VAT, cột G nhận ghi chú ở dòng đầu mỗi hóa đơn,
   và ba công thức Tổng/VAT được cập nhật trước khi lưu file.
 - Nếu toàn bộ lô không nhập ngày, cột STT của các dòng xuất mới tự đánh số từ 1 đến hết.
@@ -94,6 +95,13 @@ cho sản phẩm chưa có. Mỗi dòng được kiểm tra số lượng × đ�
   MST chỉ được điền vào ô C17 và cả ba dòng 15–17 được in đậm.
   Nút **Lưu tất cả & xuất bản mới** gom mọi ảnh đã OCR và tạo file kế tiếp như `(... 2).xlsx`,
   không ghi đè nên vẫn xuất được khi bản trước đang mở trong Excel.
+- Công thức thành tiền/Tổng/VAT được giữ trong file và đặt chế độ tự tính lại khi mở bằng
+  Excel hoặc phần mềm bảng tính tương thích. Merge, styles, hidden sheets, ảnh, page setup và
+  print area của template được bảo toàn trong phạm vi hỗ trợ OOXML của `openpyxl`.
+- Mỗi lần chạy, phần mềm ghi log vào `logs/app-YYYY-MM-DD.log` ngay cạnh file `.exe`
+  (hoặc cạnh thư mục source khi phát triển). Log tự xoay khi đạt 5 MB và giữ tối đa 5 bản cũ.
+  Lỗi xuất XLSX hiển thị mã `TECH XLSX.01` cùng mã tham chiếu để đối chiếu traceback trong log;
+  phần mềm không khởi chạy hay đóng tiến trình Excel.
 - Khi xuất hàng loạt, bước khớp/đối soát chạy ở nền để giao diện không bị đứng. Mỗi hóa đơn chỉ
   được khớp một lần cho lần xuất đó và trạng thái các ảnh được ghi SQLite trong một transaction.
 
@@ -189,4 +197,21 @@ File Excel `.xls` đời cũ chưa được đọc trực tiếp; hãy mở và 
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s app\tests -v
-```c
+```
+
+Smoke test riêng cho luồng xuất bằng template thật:
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\smoke_test_excel_export.py
+```
+
+## Build bản Windows portable
+
+Script build chạy test, smoke test, PyInstaller onedir và đóng gói ZIP:
+
+```powershell
+.\scripts\build_windows.ps1
+```
+
+Artifact được tạo tại `outputs/PhanMemXuatKho-portable.zip`. Bản portable tạo
+`logs/` cạnh `PhanMemXuatKho.exe` ngay lần chạy đầu tiên.

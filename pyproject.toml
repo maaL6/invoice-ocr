@@ -15,6 +15,7 @@ dependencies = [
     "numpy>=2,<3",
     "opencv-python-headless>=4.10,<5",
     "rapidfuzz>=3.9,<4",
+    # Windows Credential Manager only; Excel export is pure OOXML/openpyxl.
     "pywin32>=306; platform_system == 'Windows'",
 ]
 

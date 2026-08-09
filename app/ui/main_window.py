@@ -1871,9 +1871,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
     def _get_template_path(self) -> Path | None:
         """Đường dẫn tới file template Excel; None nếu không tìm thấy."""
         candidates = [
-            self.data_dir / "template xuất kho.xls",
-            Path(__file__).parents[1] / "data" / "template xuất kho.xls",
-            Path(__file__).parents[2] / "data" / "template xuất kho.xls",
+            self.data_dir / "template xuất kho.xlsx",
+            Path(__file__).parents[1] / "data" / "template xuất kho.xlsx",
+            Path(__file__).parents[2] / "data" / "template xuất kho.xlsx",
         ]
         for candidate in candidates:
             if candidate.is_file():
@@ -1899,7 +1899,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             QMessageBox.warning(
                 self,
                 "Thiếu template",
-                "Không tìm thấy file template Excel. Đặt file 'template xuất kho.xls' trong thư mục data/.",
+                "Không tìm thấy file template XLSX. Đặt file 'template xuất kho.xlsx' trong thư mục data/.",
             )
             return
         invoices = self.repository.list_all()

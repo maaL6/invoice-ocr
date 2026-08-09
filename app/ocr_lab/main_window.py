@@ -173,7 +173,7 @@ class OcrLabWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindo
         self.template_path = (
             Path(__file__).parents[2]
             / "data"
-            / "template xuất kho.xls"
+            / "template xuất kho.xlsx"
         )
         self.business_engine = InvoiceBusinessEngine()
         self._raw_ocr_result: OcrTableResult | None = None

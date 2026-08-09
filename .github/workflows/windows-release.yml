@@ -37,27 +37,7 @@ jobs:
 
       - name: Build app Windows
         shell: pwsh
-        run: |
-          $root = $env:GITHUB_WORKSPACE
-
-          python -m PyInstaller `
-            --noconfirm `
-            --clean `
-            --windowed `
-            --onedir `
-            --name PhanMemXuatKho `
-            --distpath "$root\outputs\release" `
-            --workpath "$root\outputs\pyinstaller-build" `
-            --specpath "$root\outputs\pyinstaller-spec" `
-            --add-data "$root\app\resources;app\resources" `
-            --add-data "$root\data;data" `
-            --collect-all pillow_heif `
-            "$root\app\main.py"
-
-          Compress-Archive `
-            -LiteralPath "$root\outputs\release\PhanMemXuatKho" `
-            -DestinationPath "$root\outputs\PhanMemXuatKho-portable.zip" `
-            -CompressionLevel Optimal
+        run: .\scripts\build_windows.ps1 -SkipTests
 
       - name: Lưu file build
         uses: actions/upload-artifact@v4

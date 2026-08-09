@@ -58,11 +58,12 @@ ocr_settings.json
 # Private invoice sources and generated exports
 /outputs/
 /data/*
-!/data/template xuất kho.xls
+!/data/template xuất kho.xlsx
 *.heic
 *.heif
 
 # Logs and temporary files
+logs/
 *.log
 *.tmp
 *.temp

@@ -5,4 +5,5 @@ pillow-heif>=1,<2
 numpy>=2,<3
 opencv-python-headless>=4.10,<5
 rapidfuzz>=3.9,<4
+# Chỉ dùng cho Windows Credential Manager (win32cred), không dùng Excel COM.
 pywin32>=306; platform_system == "Windows"
