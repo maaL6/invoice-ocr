@@ -27,6 +27,27 @@ QToolButton:hover {
     border-color: #d9e2ea;
 }
 
+QToolButton#imageDateToggle,
+QToolButton#imageNoteToggle {
+    min-width: 26px;
+    max-width: 26px;
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0px;
+    color: #7b8794;
+    background: #ffffff;
+    border: 1px solid #cfd8e2;
+    border-radius: 6px;
+    font-weight: 700;
+}
+
+QToolButton#imageDateToggle:checked,
+QToolButton#imageNoteToggle:checked {
+    color: #ffffff;
+    background: #23a55a;
+    border-color: #1d8b4c;
+}
+
 QPushButton#confirmButton {
     background: #1976b9;
     color: #ffffff;

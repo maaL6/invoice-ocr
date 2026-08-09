@@ -92,6 +92,8 @@ class ProductImportResult:
     unchanged: int
     price_changes: int
     removed: int = 0
+    relinked: int = 0
+    repriced: int = 0
 
 
 def normalize_price(value: object) -> str | None:

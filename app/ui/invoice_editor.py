@@ -162,6 +162,16 @@ class InvoiceEditor(QFrame):
         finally:
             self._loading = False
 
+    def set_use_image_dates(self, enabled: bool) -> None:
+        """Keep the profile-level export option when the sidebar toggle changes."""
+        if self._invoice is not None:
+            self._invoice = replace(self._invoice, use_image_dates=int(enabled))
+
+    def set_use_image_notes(self, enabled: bool) -> None:
+        """Keep the profile-level note export option when its toggle changes."""
+        if self._invoice is not None:
+            self._invoice = replace(self._invoice, use_image_notes=int(enabled))
+
     def get_metadata(self) -> dict[str, str]:
         return {
             "company_name": self.seller.text().strip(),

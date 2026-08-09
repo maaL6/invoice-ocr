@@ -22,6 +22,8 @@ class Invoice:
     creator: str = ""
     notes: str = ""
     status: str = "draft"
+    use_image_dates: int = 0
+    use_image_notes: int = 0
     created_at: str = ""
     updated_at: str = ""
 
@@ -30,7 +32,7 @@ class Invoice:
         now = utc_now()
         return cls(id=str(uuid4()), created_at=now, updated_at=now)
 
-    def with_updates(self, **changes: str) -> "Invoice":
+    def with_updates(self, **changes: object) -> "Invoice":
         return replace(self, **changes, updated_at=utc_now())
 
 

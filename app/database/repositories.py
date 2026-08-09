@@ -31,11 +31,11 @@ class InvoiceRepository:
                 INSERT INTO invoices (
                     id, document_type, document_number, document_date, seller,
                     receiver, address, tax_code, creator, notes, status,
-                    created_at, updated_at
+                    use_image_dates, use_image_notes, created_at, updated_at
                 ) VALUES (
                     :id, :document_type, :document_number, :document_date, :seller,
                     :receiver, :address, :tax_code, :creator, :notes, :status,
-                    :created_at, :updated_at
+                    :use_image_dates, :use_image_notes, :created_at, :updated_at
                 )
                 """,
                 values,
@@ -158,6 +158,8 @@ class InvoiceRepository:
                     creator=:creator,
                     notes=:notes,
                     status=:status,
+                    use_image_dates=:use_image_dates,
+                    use_image_notes=:use_image_notes,
                     updated_at=:updated_at
                 WHERE id=:id
                 """,

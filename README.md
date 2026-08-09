@@ -36,6 +36,7 @@ Lab hỗ trợ OpenAI-compatible Vision, Google AI Gemini Interactions API,
 `/v1beta/interactions`, xác thực bằng `x-goog-api-key`, lấy danh sách model từ
 `/v1beta/models` và yêu cầu structured JSON theo schema của bảng. Kết quả được
 chuẩn hóa về schema `invoice-table/1.0` với các trường:
+`document_date`, `recipient_name`, `recipient_department`, `export_reason`,
 `line_number`, `description`, `product_code`, `unit`, `requested_quantity`,
 `actual_quantity`, `unit_price` và `amount`. API key chỉ được giữ trong phiên
 hiện tại và không được lưu cùng profile.
@@ -73,9 +74,14 @@ cho sản phẩm chưa có. Mỗi dòng được kiểm tra số lượng × đ�
 
 - Có thể thêm nhiều ảnh cùng lúc rồi bấm **OCR tất cả ảnh chưa xử lý**. Ứng dụng
   chạy tuần tự toàn bộ ảnh, lưu riêng kết quả từng ảnh và giữ nguyên các ảnh đã sửa.
-- VLM chỉ đọc bảng sản phẩm để xử lý nhanh hơn; không OCR ngày hay phần thông tin
-  đầu phiếu. **Ngày** và **Ghi chú** được nhập tay nhưng đều không bắt buộc; nếu có
-  ngày thì dòng đầu của hóa đơn được ghi vào cột STT.
+- VLM đọc bảng sản phẩm, ngày ngay dưới tiêu đề **PHIẾU XUẤT KHO**, họ tên người
+  nhận, địa chỉ/bộ phận và lý do xuất kho. Ngày OCR được lưu riêng theo từng ảnh
+  và vẫn có thể sửa bằng lịch;
+  nếu không đọc chắc chắn thì hiển thị **Chưa có ngày**, không tự lấy ngày hiện tại.
+  Nút tích nhỏ cạnh ô ngày bật/tắt việc dùng ngày cho toàn bộ hồ sơ.
+- Ba nội dung họ tên, địa chỉ/bộ phận và lý do được ghép bằng dấu cách vào Ghi chú
+  của từng ảnh. Nút tích nhỏ cạnh ô Ghi chú bật/tắt xuất ghi chú cho riêng hồ sơ;
+  khi bật, ghi chú chỉ nằm ở dòng sản phẩm đầu tiên của mỗi ảnh.
 - Có thể chuyển tự do giữa các ảnh. Sau khi lưu một hóa đơn, ứng dụng tự chuyển tới
   ảnh chưa duyệt tiếp theo. Trong bảng OCR có nút xóa dòng và STT được đánh lại.
 - Có thể đưa ảnh lên/xuống hoặc sắp xếp tự nhiên theo tên file; thứ tự này được lưu
@@ -86,7 +92,8 @@ cho sản phẩm chưa có. Mỗi dòng được kiểm tra số lượng × đ�
   không cần cài Microsoft Excel để xuất file. Dòng sản phẩm
   mới được chèn ngay trước khối Tổng/VAT, cột G nhận ghi chú ở dòng đầu mỗi hóa đơn,
   và ba công thức Tổng/VAT được cập nhật trước khi lưu file.
-- Nếu toàn bộ lô không nhập ngày, cột STT của các dòng xuất mới tự đánh số từ 1 đến hết.
+- Khi bật ngày ảnh, dòng đầu của mỗi ảnh ghi ngày theo dạng `ngày.tháng.năm` ở cột
+  STT. Khi tắt, cột STT tự đánh số từ 1 đến hết qua tất cả ảnh trong hồ sơ.
 - Khung **Thông tin chung của file Excel** tách riêng tên doanh nghiệp, địa chỉ, MST và ngày tạo file
   khỏi ngày hóa đơn/ghi chú của từng ảnh. Các giá trị chung chỉ cần nhập một lần cho cả phiên.
   Ngày tạo file mặc định là hôm nay, vẫn sửa được, và được ghi vào ô gộp E18:F18 theo dạng
@@ -173,8 +180,10 @@ alias sau khi ảnh đã được xác nhận rồi người dùng bấm **Lưu*
   phạm vi tìm kiếm, gợi ý và đối chiếu giá. Xóa hồ sơ sẽ xóa danh mục đi kèm.
 - Nhập bảng giá `.xlsx`/`.xlsm` qua bước xem trước, tự nhận diện nhóm, tên, đơn vị,
   xuất xứ, quy cách, đơn giá và ghi chú từ file mẫu nhiều vùng tiêu đề.
-- Import lại có thể thay thế toàn bộ báo giá hoặc gộp/cập nhật; cùng sản phẩm sẽ giữ
-  lịch sử giá và không xóa thông tin đang có khi ô tương ứng trong file mới bị bỏ trống.
+- **Gộp/cập nhật** giữ sản phẩm cũ, thêm sản phẩm mới và cập nhật các trường có dữ
+  liệu trong file. **Thay thế** xóa toàn bộ danh mục/lịch sử giá của riêng hồ sơ rồi
+  nhập lại file mới; dòng hóa đơn còn sản phẩm tương ứng được nối lại và tính lại
+  đơn giá, thành tiền theo danh mục mới.
 - Chọn sản phẩm từ danh mục để tự điền tên/quy cách, mã nội bộ, đơn vị và đơn giá
   vào bảng mặt hàng; liên kết `product_id` được giữ khi lưu hồ sơ.
 - Khi sửa cột tên trên bảng chính, danh sách gợi ý chỉ hiển thị tên sản phẩm;

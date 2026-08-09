@@ -19,7 +19,9 @@ from app.database.repositories import InvoiceRepository  # noqa: E402
 from app.domain.invoice import InvoiceItem  # noqa: E402
 from app.domain.product import ProductImportRow  # noqa: E402
 from app.services.image_service import ImageService  # noqa: E402
+from app.services.invoice_excel_export import export_stt_values  # noqa: E402
 from app.ui.main_window import MainWindow, ProfileDeletionDialog  # noqa: E402
+from app.ui.product_catalog import ProductCatalogDialog  # noqa: E402
 from app.ui.invoice_table import (  # noqa: E402
     ProductSuggestionDelegate,
     ProductSuggestionEditor,
@@ -60,6 +62,14 @@ class MainWindowWorkflowTest(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail("Tác vụ nền không hoàn tất trong thời gian kiểm thử.")
+
+    def test_product_catalog_dialog_height_is_reduced_by_fifteen_percent(self) -> None:
+        dialog = ProductCatalogDialog(self.window.product_repository)
+        try:
+            self.assertEqual(578, dialog.height())
+        finally:
+            dialog.close()
+            dialog.deleteLater()
 
     def test_adding_image_does_not_discard_unsaved_form_values(self) -> None:
         self.window._create_invoice()
@@ -302,7 +312,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         model = self.window.editor.model
         description_column = model.column_for_key("description")
         model.setData(model.index(0, description_column), "Sản phẩm ảnh một")
-        self.window.image_date_input.setText("28.7.2026")
+        self.window.image_date_input.setDate(QDate(2026, 7, 28))
         self.window.image_note_input.setText("Kho A")
 
         self.window.image_list.setCurrentRow(1)
@@ -315,7 +325,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual(
             "Sản phẩm ảnh một", model.data(model.index(0, description_column))
         )
-        self.assertEqual("28.7.2026", self.window.image_date_input.text())
+        self.assertEqual("28/07/2026", self.window.image_date_input.text())
         self.assertEqual("Kho A", self.window.image_note_input.text())
         self.assertTrue(self.window.image_list.item(0).text().startswith("28.7.2026\n"))
         self.assertIn("hoa-don.png", self.window.image_list.item(0).text().splitlines()[1])
@@ -323,17 +333,133 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("Kho A", images[0].note_text)
         self.assertEqual("Kho B", images[1].note_text)
 
-    def test_compact_image_date_is_formatted_before_saving(self) -> None:
+    def test_image_date_picker_saves_an_iso_date(self) -> None:
         self.window._create_invoice()
         self.window._import_images([self.source_image])
         self._wait_for_background()
 
-        self.window.image_date_input.setText("02112026")
+        self.window.image_date_input.setDate(QDate(2026, 11, 2))
         self.window._save_selected_image_metadata()
 
         self.assertEqual("02/11/2026", self.window.image_date_input.text())
         image = self.window.repository.list_images(self.window.current_invoice.id)[0]
-        self.assertEqual("02/11/2026", image.document_date)
+        self.assertEqual("2026-11-02", image.document_date)
+
+    def test_image_without_an_ocr_date_does_not_default_to_today(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+
+        self.assertEqual("Chưa có ngày", self.window.image_date_input.text())
+        self.assertEqual(
+            "hoa-don.png", self.window.image_list.item(0).text().splitlines()[0]
+        )
+        image = self.window.repository.list_images(self.window.current_invoice.id)[0]
+        self.assertEqual("", image.document_date)
+
+    def test_profile_date_toggle_controls_export_for_all_images(self) -> None:
+        invoice = self.window.repository.create()
+        second_image = self.source_image.with_name("hoa-don-2.png")
+        second_image.write_bytes(self.source_image.read_bytes())
+        images, errors = self.window.image_service.import_images(
+            invoice.id, [self.source_image, second_image]
+        )
+        self.assertEqual([], errors)
+        for index, image in enumerate(images, start=1):
+            self.window.repository.update_image_metadata(
+                image.id,
+                document_date=f"2026-08-0{index + 2}",
+                note_text="",
+            )
+            self.window.repository.replace_items(
+                invoice.id,
+                [
+                    InvoiceItem(
+                        id=f"date-row-{index}",
+                        invoice_id=invoice.id,
+                        image_id=image.id,
+                        line_number=1,
+                        description=f"Sản phẩm {index}",
+                        actual_quantity="1",
+                        unit_price="1000",
+                        amount="1000",
+                    )
+                ],
+                image_id=image.id,
+            )
+        self.assertTrue(self.window._load_invoice(invoice.id))
+
+        rows_without_dates = self.window._export_rows_for_invoice(invoice)
+        self.assertEqual([1, 2], export_stt_values(rows_without_dates))
+        self.assertFalse(self.window.image_date_toggle.isChecked())
+
+        self.window.image_date_toggle.setChecked(True)
+        enabled_invoice = self.window.current_invoice
+        assert enabled_invoice is not None
+        rows_with_dates = self.window._export_rows_for_invoice(enabled_invoice)
+        self.assertEqual(
+            ["3.8.2026", "4.8.2026"], export_stt_values(rows_with_dates)
+        )
+        self.assertEqual(QSize(26, 26), self.window.image_date_toggle.size())
+        self.assertTrue(self.window._save_current())
+        saved_invoice = self.window.repository.get(invoice.id)
+        assert saved_invoice is not None
+        self.assertEqual(1, saved_invoice.use_image_dates)
+
+    def test_profile_note_toggle_exports_only_first_product_row_of_each_image(self) -> None:
+        invoice = self.window.repository.create()
+        second_image = self.source_image.with_name("hoa-don-2.png")
+        second_image.write_bytes(self.source_image.read_bytes())
+        images, errors = self.window.image_service.import_images(
+            invoice.id, [self.source_image, second_image]
+        )
+        self.assertEqual([], errors)
+        for image_index, image in enumerate(images, start=1):
+            self.window.repository.update_image_metadata(
+                image.id,
+                document_date="",
+                note_text=f"Ghi chú ảnh {image_index}",
+            )
+            self.window.repository.replace_items(
+                invoice.id,
+                [
+                    InvoiceItem(
+                        id=f"note-row-{image_index}-{row_index}",
+                        invoice_id=invoice.id,
+                        image_id=image.id,
+                        line_number=row_index,
+                        description=f"Sản phẩm {image_index}.{row_index}",
+                        actual_quantity="1",
+                        unit_price="1000",
+                        amount="1000",
+                    )
+                    for row_index in (1, 2)
+                ],
+                image_id=image.id,
+            )
+        self.assertTrue(self.window._load_invoice(invoice.id))
+
+        rows_without_notes = self.window._export_rows_for_invoice(invoice)
+        self.assertEqual(["", "", "", ""], [row.note for row in rows_without_notes])
+        self.assertFalse(self.window.image_note_toggle.isChecked())
+
+        self.window.image_note_toggle.setChecked(True)
+        enabled_invoice = self.window.current_invoice
+        assert enabled_invoice is not None
+        rows_with_notes = self.window._export_rows_for_invoice(enabled_invoice)
+        self.assertEqual(
+            ["Ghi chú ảnh 1", "", "Ghi chú ảnh 2", ""],
+            [row.note for row in rows_with_notes],
+        )
+        self.assertEqual(QSize(26, 26), self.window.image_note_toggle.size())
+        self.assertTrue(self.window._save_current())
+        saved_invoice = self.window.repository.get(invoice.id)
+        assert saved_invoice is not None
+        self.assertEqual(1, saved_invoice.use_image_notes)
+
+        other_invoice = self.window.repository.create()
+        self.assertTrue(self.window._load_invoice(other_invoice.id))
+        self.assertFalse(self.window.image_note_toggle.isChecked())
 
     def test_each_profile_shows_only_its_own_images(self) -> None:
         self.window._create_invoice()

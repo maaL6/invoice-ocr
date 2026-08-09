@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,25 @@ OCR_TABLE_RESPONSE_SCHEMA: dict[str, Any] = {
         "status": {
             "type": "string",
             "enum": ["success", "partial"],
+        },
+        "document_date": {
+            "type": "string",
+            "description": (
+                "Ngày lập phiếu ngay dưới tiêu đề PHIẾU XUẤT KHO, chuẩn hóa yyyy-MM-dd; "
+                "để trống nếu không đọc chắc chắn."
+            ),
+        },
+        "recipient_name": {
+            "type": "string",
+            "description": "Nội dung điền sau nhãn Họ và tên người nhận hàng.",
+        },
+        "recipient_department": {
+            "type": "string",
+            "description": "Nội dung điền sau nhãn Địa chỉ (bộ phận).",
+        },
+        "export_reason": {
+            "type": "string",
+            "description": "Nội dung điền sau nhãn Lý do xuất kho.",
         },
         "rows": {
             "type": "array",
@@ -71,7 +91,16 @@ OCR_TABLE_RESPONSE_SCHEMA: dict[str, Any] = {
             "items": {"type": "string"},
         },
     },
-    "required": ["schema_version", "status", "rows", "warnings"],
+    "required": [
+        "schema_version",
+        "status",
+        "document_date",
+        "recipient_name",
+        "recipient_department",
+        "export_reason",
+        "rows",
+        "warnings",
+    ],
 }
 
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -112,14 +141,24 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {
 
 
 DEFAULT_TABLE_PROMPT = """\
-Chỉ nhận dạng các dòng dữ liệu trong bảng vật tư/hàng hóa của phiếu xuất kho.
-Bỏ qua toàn bộ phần tiêu đề phiếu, thông tin người nhận, chữ ký, dòng "Cộng" và
-mọi ghi chú nằm ngoài bảng.
+Chỉ nhận dạng các dòng dữ liệu trong bảng vật tư/hàng hóa và bốn trường ở phần đầu
+của phiếu xuất kho: ngày lập phiếu, họ tên người nhận, địa chỉ/bộ phận và lý do xuất kho.
+Nhận dạng ngày lập phiếu theo mốc nội dung sau:
+- Tìm tiêu đề in hoa, cỡ chữ lớn "PHIẾU XUẤT KHO".
+- document_date là dòng "Ngày ... tháng ... năm ..." nằm NGAY BÊN DƯỚI tiêu đề đó,
+  thường ở giữa phần đầu phiếu và phía trên thông tin người nhận/bảng sản phẩm.
+- Xác định vị trí tương đối theo tiêu đề, không dùng tọa độ pixel tuyệt đối; tờ phiếu
+  có thể chiếm phần lớn hoặc chỉ một phần nhỏ của ảnh, bị nghiêng hoặc méo phối cảnh.
+Bỏ qua các phần tiêu đề khác, chữ ký, dòng "Cộng" và mọi ghi chú nằm ngoài bảng.
 
 Trả về duy nhất một JSON object, không kèm Markdown hay giải thích:
 {
   "schema_version": "invoice-table/1.0",
   "status": "success",
+  "document_date": "2026-07-26",
+  "recipient_name": "C.Phương Anh",
+  "recipient_department": "T4N7T",
+  "export_reason": "",
   "rows": [
     {
       "line_number": 1,
@@ -138,8 +177,17 @@ Trả về duy nhất một JSON object, không kèm Markdown hay giải thích:
 
 Quy tắc:
 - Mỗi dòng viết tay trong bảng là một phần tử rows.
-- Bỏ qua ngày lập phiếu, họ tên, bộ phận, địa chỉ và lý do xuất kho ở phần đầu ảnh.
-- Chỉ tập trung nhận dạng bảng sản phẩm để giảm thời gian xử lý; người dùng sẽ nhập Ghi chú riêng.
+- Chỉ đọc ngày lập phiếu ở dòng ngay dưới tiêu đề lớn "PHIẾU XUẤT KHO". Không lấy
+  dòng ngày gần khu vực chữ ký cuối trang, ngày trong dòng thông tư/mẫu biểu, hoặc
+  bất kỳ ngày nào ở vị trí khác.
+- Ghép phần số in sẵn với chữ/số viết tay trên cùng dòng. Ví dụ mẫu in sẵn "năm 202..."
+  và người dùng viết thêm "6" phải được hiểu là năm 2026.
+- Chuẩn hóa ngày đọc được thành yyyy-MM-dd. Nếu không nhìn rõ đủ ngày, tháng, năm thì trả chuỗi rỗng.
+- recipient_name chỉ chứa phần viết tay/điền sau nhãn "Họ và tên người nhận hàng".
+- recipient_department chỉ chứa phần viết tay/điền sau nhãn "Địa chỉ (bộ phận)".
+- export_reason chỉ chứa phần viết tay/điền sau nhãn "Lý do xuất kho" ở gạch đầu dòng thứ hai.
+- Không đưa các nhãn in sẵn, dấu chấm dẫn, dấu gạch đầu dòng hoặc nội dung của trường
+  kế bên vào ba giá trị trên. Giữ nguyên chữ viết tắt nhìn thấy; trường trống trả chuỗi rỗng.
 - Không đoán nội dung. Ô không đọc được hoặc không có dữ liệu phải là chuỗi rỗng.
 - Giữ số lượng, đơn giá và thành tiền dưới dạng chuỗi đúng như nhìn thấy.
 - line_number là số thứ tự nguyên; nếu không đọc được thì dùng thứ tự dòng từ trên xuống.
@@ -169,6 +217,9 @@ class OcrTableResult:
     rows: tuple[OcrTableRow, ...] = ()
     warnings: tuple[str, ...] = ()
     document_date: str = ""
+    recipient_name: str = ""
+    recipient_department: str = ""
+    export_reason: str = ""
     raw_text: str = ""
     schema_version: str = OCR_TABLE_SCHEMA_VERSION
 
@@ -176,6 +227,10 @@ class OcrTableResult:
         result: dict[str, Any] = {
             "schema_version": self.schema_version,
             "status": self.status,
+            "document_date": self.document_date,
+            "recipient_name": self.recipient_name,
+            "recipient_department": self.recipient_department,
+            "export_reason": self.export_reason,
             "rows": [row.to_dict() for row in self.rows],
             "warnings": list(self.warnings),
         }
@@ -185,6 +240,18 @@ class OcrTableResult:
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
+
+    def combined_note_text(self) -> str:
+        """Join recognized header fields in their visual order for one image."""
+        return " ".join(
+            value
+            for value in (
+                self.recipient_name,
+                self.recipient_department,
+                self.export_reason,
+            )
+            if value
+        )
 
 
 OCR_MIME_TYPES: dict[str, str] = {
@@ -353,6 +420,33 @@ def normalize_ocr_payload(payload: Any, response_path: str = "") -> OcrTableResu
 
     normalized_rows: list[OcrTableRow] = []
     warnings = _normalize_warnings(envelope.get("warnings"))
+    raw_document_date = str(
+        envelope.get("document_date")
+        or envelope.get("ngay_chung_tu")
+        or envelope.get("ngày_chứng_từ")
+        or ""
+    ).strip()
+    document_date = normalize_ocr_document_date(raw_document_date)
+    if raw_document_date and not document_date:
+        warnings.append("Ngày phía trên bảng không hợp lệ nên không được áp dụng.")
+    recipient_name = normalize_ocr_metadata_text(
+        envelope.get("recipient_name")
+        or envelope.get("receiver_name")
+        or envelope.get("ho_ten_nguoi_nhan")
+        or envelope.get("họ_tên_người_nhận")
+    )
+    recipient_department = normalize_ocr_metadata_text(
+        envelope.get("recipient_department")
+        or envelope.get("recipient_address")
+        or envelope.get("dia_chi_bo_phan")
+        or envelope.get("địa_chỉ_bộ_phận")
+    )
+    export_reason = normalize_ocr_metadata_text(
+        envelope.get("export_reason")
+        or envelope.get("reason")
+        or envelope.get("ly_do_xuat_kho")
+        or envelope.get("lý_do_xuất_kho")
+    )
     for index, row_value in enumerate(rows_value, start=1):
         if not isinstance(row_value, dict):
             warnings.append(f"Bỏ qua dòng {index} vì không phải JSON object.")
@@ -382,9 +476,43 @@ def normalize_ocr_payload(payload: Any, response_path: str = "") -> OcrTableResu
         status=status,
         rows=tuple(normalized_rows),
         warnings=tuple(dict.fromkeys(warnings)),
-        document_date="",
+        document_date=document_date,
+        recipient_name=recipient_name,
+        recipient_department=recipient_department,
+        export_reason=export_reason,
         raw_text=raw_text,
     )
+
+
+def normalize_ocr_metadata_text(value: object) -> str:
+    """Clean one handwritten header value without inventing missing content."""
+    text = " ".join(str(value or "").split())
+    return text.strip(" .,:;|-–—")
+
+
+def normalize_ocr_document_date(value: object) -> str:
+    """Normalize the fixed date above the item table without guessing missing parts."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    patterns = (
+        r"(?:ngày\s*:?\s*)?(\d{1,2})\s*[/.-]\s*(\d{1,2})\s*[/.-]\s*(\d{4})",
+        r"(?:ngày\s*:?\s*)?(\d{1,2})\s*tháng\s*(\d{1,2})\s*năm\s*(\d{4})",
+        r"(\d{4})\s*[/.-]\s*(\d{1,2})\s*[/.-]\s*(\d{1,2})",
+    )
+    for index, pattern in enumerate(patterns):
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match is None:
+            continue
+        first, second, third = (int(part) for part in match.groups())
+        year, month, day = (
+            (first, second, third) if index == 2 else (third, second, first)
+        )
+        try:
+            return date(year, month, day).isoformat()
+        except ValueError:
+            return ""
+    return ""
 
 
 def extract_response_value(payload: Any, path: str) -> Any:

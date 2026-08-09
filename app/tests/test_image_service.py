@@ -105,6 +105,21 @@ class ImageServiceTest(unittest.TestCase):
         with Image.open(BytesIO(self.service.view_bytes(imported[0]))) as preview:
             self.assertEqual((64, 48), preview.size)
 
+    def test_ocr_crop_extends_above_detected_table_using_relative_size(self) -> None:
+        table_points = (
+            (0.12, 0.24),
+            (0.96, 0.24),
+            (0.97, 0.77),
+            (0.10, 0.77),
+        )
+
+        expanded = self.service._expand_ocr_crop_upward(table_points)
+
+        self.assertLess(expanded[0][1], 0.06)
+        self.assertLess(expanded[1][1], 0.06)
+        self.assertEqual(table_points[2:], expanded[2:])
+        self.assertTrue(all(0.0 <= value <= 1.0 for point in expanded for value in point))
+
     def test_corrupt_supported_image_is_rejected_without_partial_record(self) -> None:
         invoice = self.repository.create()
         source = self.root / "hong.png"

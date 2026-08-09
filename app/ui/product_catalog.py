@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -110,7 +111,7 @@ class ProductImportPreviewDialog(QDialog):
 class ProductCatalogDialog(QDialog):
     # Phát sau khi nhập Excel thành công: cửa sổ mở dialog phải nạp lại
     # cache ProductMatcher (danh mục trong RAM đã lỗi thời).
-    catalog_changed = Signal()
+    catalog_changed = Signal(bool)
 
     def __init__(
         self,
@@ -118,11 +119,13 @@ class ProductCatalogDialog(QDialog):
         *,
         select_mode: bool = False,
         catalog_name: str = "",
+        prepare_import: Callable[[], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.repository = repository
         self.select_mode = select_mode
+        self.prepare_import = prepare_import
         self.excel_service = ProductExcelService()
         self._products: list[Product] = []
         self._search_timer = QTimer(self)
@@ -134,7 +137,7 @@ class ProductCatalogDialog(QDialog):
         if catalog_name.strip():
             title = f"{title} — {catalog_name.strip()}"
         self.setWindowTitle(title)
-        self.resize(1120, 680)
+        self.resize(1120, 578)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tìm theo tên sản phẩm — có thể gõ không dấu…")
@@ -250,22 +253,24 @@ class ProductCatalogDialog(QDialog):
             mode_dialog.setIcon(QMessageBox.Icon.Question)
             mode_dialog.setText(
                 "Hồ sơ đã có báo giá.\n\n"
-                "Thay thế sẽ loại các sản phẩm không còn trong file mới.\n"
+                "Thay thế sẽ xóa toàn bộ danh mục hiện tại rồi nhập lại file mới.\n"
                 "Gộp/cập nhật sẽ giữ lại các sản phẩm cũ."
             )
             replace_button = mode_dialog.addButton(
                 "Thay thế", QMessageBox.ButtonRole.AcceptRole
             )
-            mode_dialog.addButton(
+            merge_button = mode_dialog.addButton(
                 "Gộp/cập nhật", QMessageBox.ButtonRole.ActionRole
             )
             cancel_button = mode_dialog.addButton(QMessageBox.StandardButton.Cancel)
-            mode_dialog.setDefaultButton(replace_button)
+            mode_dialog.setDefaultButton(merge_button)
             mode_dialog.exec()
             clicked = mode_dialog.clickedButton()
             if clicked is cancel_button or clicked is None:
                 return
             replace_catalog = clicked is replace_button
+        if self.prepare_import is not None and not self.prepare_import():
+            return
         try:
             result = self.repository.import_rows(
                 preview.rows,
@@ -277,7 +282,7 @@ class ProductCatalogDialog(QDialog):
             QMessageBox.critical(self, "Không thể nhập danh mục", str(error))
             return
         self.refresh()
-        self.catalog_changed.emit()
+        self.catalog_changed.emit(replace_catalog)
         QMessageBox.information(
             self,
             "Đã nhập danh mục",
@@ -285,7 +290,8 @@ class ProductCatalogDialog(QDialog):
             f"Cập nhật: {result.updated}\n"
             f"Không thay đổi: {result.unchanged}\n"
             f"Mốc giá mới: {result.price_changes}\n"
-            f"Đã loại khỏi báo giá: {result.removed}",
+            f"Đã xóa khi thay thế: {result.removed}\n"
+            f"Dòng hóa đơn đã cập nhật giá: {result.repriced}",
         )
 
     def _accept_if_selecting(self) -> None:

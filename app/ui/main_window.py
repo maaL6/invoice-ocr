@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIc
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDateEdit,
     QDialog,
     QFileDialog,
     QFrame,
@@ -39,6 +40,7 @@ from app.domain.invoice import Invoice, InvoiceImage, InvoiceImageOcrPayload, In
 from app.domain.product import Product
 from app.ocr.api_client import OcrApiClient, OcrRunResult
 from app.ocr.models import (
+    DEFAULT_TABLE_PROMPT,
     OcrTableResult,
     OcrTableRow,
     mime_type_for_path,
@@ -64,6 +66,7 @@ from app.services.invoice_excel_export import (
     InvoiceExportMetadata,
     InvoiceExportRow,
     next_available_export_path,
+    parse_document_date,
 )
 from app.services.product_matcher import (
     MATCH_OK,
@@ -97,6 +100,7 @@ REVIEW_DEBOUNCE_MS = 400
 # cảnh báo vàng; chỉ từ 90 điểm mới được xem là khớp chắc chắn.
 AUTO_MATCH_REVIEW_THRESHOLD = 50.0
 AUTO_MATCH_CONFIDENT_THRESHOLD = 90.0
+EMPTY_IMAGE_DATE = QDate(1900, 1, 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,7 +222,18 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.data_dir / "ocr_settings.json"
         )
         # Một profile production với pool API key lưu trong JSON của ứng dụng.
-        self._ocr_config = self.ocr_settings_store.load()
+        loaded_ocr_config = self.ocr_settings_store.load()
+        self._ocr_config = (
+            replace(
+                loaded_ocr_config,
+                profile=replace(
+                    loaded_ocr_config.profile,
+                    prompt_text=DEFAULT_TABLE_PROMPT,
+                ),
+            )
+            if loaded_ocr_config is not None
+            else None
+        )
         self._ocr_pending = False
         # Ảnh đang được gửi OCR (để gỡ trạng thái 'processing' khi đóng app).
         self._ocr_image_id: str | None = None
@@ -309,15 +324,36 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.sort_images_button = QPushButton("Sắp xếp theo tên")
         self.sort_images_button.setObjectName("subtleButton")
         self.sort_images_button.clicked.connect(self._sort_images_by_name)
-        self.image_date_input = QLineEdit()
-        self.image_date_input.setPlaceholderText(
-            "Ngày của ảnh (không bắt buộc): dd/mm/yyyy hoặc ddmmyyyy"
+        self.image_date_input = QDateEdit()
+        self.image_date_input.setCalendarPopup(True)
+        self.image_date_input.setDisplayFormat("dd/MM/yyyy")
+        self.image_date_input.setMinimumDate(EMPTY_IMAGE_DATE)
+        self.image_date_input.setSpecialValueText("Chưa có ngày")
+        self.image_date_input.setKeyboardTracking(False)
+        self.image_date_input.setDate(EMPTY_IMAGE_DATE)
+        self.image_date_input.setToolTip("Ngày dùng cho ảnh đang chọn")
+        self.image_date_input.dateChanged.connect(self._save_selected_image_metadata)
+        self.image_date_toggle = QToolButton()
+        self.image_date_toggle.setObjectName("imageDateToggle")
+        self.image_date_toggle.setText("✓")
+        self.image_date_toggle.setCheckable(True)
+        self.image_date_toggle.setFixedSize(26, 26)
+        self.image_date_toggle.setToolTip(
+            "Bật/tắt ngày ảnh khi xuất Excel cho toàn bộ hồ sơ"
         )
-        self.image_date_input.textEdited.connect(self._format_compact_image_date)
-        self.image_date_input.editingFinished.connect(self._save_selected_image_metadata)
+        self.image_date_toggle.toggled.connect(self._toggle_image_dates)
         self.image_note_input = QLineEdit()
         self.image_note_input.setPlaceholderText("Ghi chú của ảnh (không bắt buộc)")
         self.image_note_input.editingFinished.connect(self._save_selected_image_metadata)
+        self.image_note_toggle = QToolButton()
+        self.image_note_toggle.setObjectName("imageNoteToggle")
+        self.image_note_toggle.setText("✓")
+        self.image_note_toggle.setCheckable(True)
+        self.image_note_toggle.setFixedSize(26, 26)
+        self.image_note_toggle.setToolTip(
+            "Bật/tắt ghi chú ảnh khi xuất Excel cho toàn bộ hồ sơ"
+        )
+        self.image_note_toggle.toggled.connect(self._toggle_image_notes)
 
         self._sidebar_width = 260
         self.sidebar = self._build_sidebar()
@@ -445,8 +481,18 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         layout.addWidget(self.image_list, 1)
         layout.addWidget(self.sort_images_button)
         layout.addLayout(image_buttons)
-        layout.addWidget(self.image_date_input)
-        layout.addWidget(self.image_note_input)
+        image_date_row = QHBoxLayout()
+        image_date_row.setContentsMargins(0, 0, 0, 0)
+        image_date_row.setSpacing(5)
+        image_date_row.addWidget(self.image_date_input, 1)
+        image_date_row.addWidget(self.image_date_toggle)
+        layout.addLayout(image_date_row)
+        image_note_row = QHBoxLayout()
+        image_note_row.setContentsMargins(0, 0, 0, 0)
+        image_note_row.setSpacing(5)
+        image_note_row.addWidget(self.image_note_input, 1)
+        image_note_row.addWidget(self.image_note_toggle)
+        layout.addLayout(image_note_row)
         return panel
 
     def _build_actions(self) -> None:
@@ -543,6 +589,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         dialog = ProductCatalogDialog(
             self.product_repository,
             catalog_name=self.current_invoice.document_number,
+            prepare_import=self._prepare_catalog_import,
             parent=self,
         )
         # Nhập Excel trong dialog phải nạp lại cache để lượt kiểm tra nền
@@ -550,7 +597,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         dialog.catalog_changed.connect(self._on_catalog_changed)
         dialog.exec()
 
-    def _on_catalog_changed(self) -> None:
+    def _prepare_catalog_import(self) -> bool:
+        """Persist table drafts before a catalog transaction can reprice them."""
+        return self._save_current()
+
+    def _on_catalog_changed(self, replace_catalog: bool = False) -> None:
         """Danh mục vừa đổi (nhập Excel…): nạp lại cache khớp rồi hẹn khớp lại.
 
         Không có bước này, ProductMatcher giữ danh mục cũ vô thời hạn: bảng vẫn
@@ -559,6 +610,17 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         """
         if self._product_matcher is not None:
             self._product_matcher.reload_cache()
+        if replace_catalog and self.current_invoice is not None:
+            invoice_id = self.current_invoice.id
+            active_image_id = self._active_image_id
+            self._invoice_workspace_drafts.pop(invoice_id, None)
+            self._image_item_drafts = {}
+            if self._load_invoice(invoice_id) and active_image_id:
+                for row in range(self.image_list.count()):
+                    image = self.image_list.item(row).data(Qt.ItemDataRole.UserRole)
+                    if isinstance(image, InvoiceImage) and image.id == active_image_id:
+                        self.image_list.setCurrentRow(row)
+                        break
         self._schedule_review_refresh()
 
     def _choose_product(self) -> None:
@@ -582,6 +644,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.product_repository,
             select_mode=True,
             catalog_name=self.current_invoice.document_number,
+            prepare_import=self._prepare_catalog_import,
             parent=self,
         )
         # Dialog chọn cũng có nút "Nhập từ Excel…" nên vẫn phải nạp lại cache.
@@ -975,9 +1038,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
     @staticmethod
     def _image_list_text(image: InvoiceImage, order: int) -> str:
         status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
-        lines = []
-        if image.document_date.strip():
-            lines.append(image.document_date.strip())
+        parsed = parse_document_date(image.document_date)
+        lines = [f"{parsed.day}.{parsed.month}.{parsed.year}"] if parsed else []
         lines.append(image.original_name)
         lines.append(f"{order:02d} • {status}")
         return "\n".join(lines)
@@ -1055,9 +1117,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
     def _save_selected_image_metadata(self) -> None:
         if self._syncing_image_metadata or self._selected_image is None:
             return
-        document_date = self._normalized_image_date(self.image_date_input.text())
-        if document_date != self.image_date_input.text():
-            self.image_date_input.setText(document_date)
+        selected_date = self.image_date_input.date()
+        document_date = (
+            ""
+            if selected_date == EMPTY_IMAGE_DATE
+            else selected_date.toString("yyyy-MM-dd")
+        )
         note_text = self.image_note_input.text().strip()
         if (
             document_date == self._selected_image.document_date
@@ -1083,7 +1148,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                                 str(self.image_service.thumbnail_path(updated)),
                                 f"Trạng thái OCR: {OCR_STATUS_LABELS.get(updated.ocr_status, updated.ocr_status)}",
                                 *(
-                                    [f"Ngày ảnh: {updated.document_date}"]
+                                    [
+                                        "Ngày ảnh: "
+                                        + self._image_list_text(updated, row + 1).splitlines()[0]
+                                    ]
                                     if updated.document_date
                                     else []
                                 ),
@@ -1093,27 +1161,49 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                     )
                     break
 
-    @staticmethod
-    def _normalized_image_date(text: str) -> str:
-        """Đổi ngày gõ liền theo ddMMyyyy thành định dạng dễ đọc dd/MM/yyyy."""
-        value = text.strip()
-        if len(value) != 8 or not value.isdigit():
-            return value
-        date = QDate.fromString(value, "ddMMyyyy")
-        return date.toString("dd/MM/yyyy") if date.isValid() else value
+    def _toggle_image_dates(self, enabled: bool) -> None:
+        if self._syncing_image_metadata or self.current_invoice is None:
+            return
+        self.current_invoice = replace(
+            self.current_invoice, use_image_dates=int(enabled)
+        )
+        self.invoice_info.set_use_image_dates(enabled)
+        self._mark_dirty()
 
-    def _format_compact_image_date(self, text: str) -> None:
-        formatted = self._normalized_image_date(text)
-        if formatted != text:
-            self.image_date_input.setText(formatted)
+    def _toggle_image_notes(self, enabled: bool) -> None:
+        if self._syncing_image_metadata or self.current_invoice is None:
+            return
+        self.current_invoice = replace(
+            self.current_invoice, use_image_notes=int(enabled)
+        )
+        self.invoice_info.set_use_image_notes(enabled)
+        self._mark_dirty()
 
     def _load_image_metadata(self, image: InvoiceImage | None) -> None:
         self._syncing_image_metadata = True
         try:
-            self.image_date_input.setText(image.document_date if image else "")
+            parsed = parse_document_date(image.document_date) if image else None
+            if parsed is None:
+                self.image_date_input.setDate(EMPTY_IMAGE_DATE)
+            else:
+                self.image_date_input.setDate(
+                    QDate(parsed.year, parsed.month, parsed.day)
+                )
             self.image_note_input.setText(image.note_text if image else "")
             self.image_date_input.setEnabled(image is not None)
             self.image_note_input.setEnabled(image is not None)
+            self.image_date_toggle.setChecked(
+                bool(self.current_invoice and self.current_invoice.use_image_dates)
+            )
+            self.image_note_toggle.setChecked(
+                bool(self.current_invoice and self.current_invoice.use_image_notes)
+            )
+            self.image_date_toggle.setEnabled(
+                image is not None and self.current_invoice is not None
+            )
+            self.image_note_toggle.setEnabled(
+                image is not None and self.current_invoice is not None
+            )
         finally:
             self._syncing_image_metadata = False
 
@@ -1877,7 +1967,17 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.remove_image_button.setEnabled(not locked)
         self.sort_images_button.setEnabled(not locked)
         self.image_date_input.setEnabled(not locked and self._selected_image is not None)
+        self.image_date_toggle.setEnabled(
+            not locked
+            and self._selected_image is not None
+            and self.current_invoice is not None
+        )
         self.image_note_input.setEnabled(not locked and self._selected_image is not None)
+        self.image_note_toggle.setEnabled(
+            not locked
+            and self._selected_image is not None
+            and self.current_invoice is not None
+        )
         self.new_action.setEnabled(not locked)
         self.add_image_action.setEnabled(not locked)
         self.delete_action.setEnabled(not locked)
@@ -2044,9 +2144,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         for image in self.repository.list_images(invoice.id):
             items = self.repository.list_items(invoice.id, image_id=image.id)
             for index, item in enumerate(items):
+                image_date = ""
+                if invoice.use_image_dates and index == 0:
+                    image_date = image.document_date
                 rows.append(
                     InvoiceExportRow(
-                        document_date=image.document_date if index == 0 else "",
+                        document_date=image_date,
                         product_name=item.description,
                         unit=item.unit,
                         quantity=parse_decimal(
@@ -2054,7 +2157,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                         ),
                         unit_price=parse_decimal(item.unit_price),
                         amount=parse_decimal(item.amount),
-                        note=image.note_text if index == 0 else "",
+                        note=(
+                            image.note_text
+                            if invoice.use_image_notes and index == 0
+                            else ""
+                        ),
                     )
                 )
         return rows
@@ -2189,6 +2296,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                     original_json=result.canonical.to_json(),
                     raw_response=result.exchange.raw_response,
                     source_edit_version=current_image.edit_version,
+                )
+                current_image = self._apply_ocr_image_metadata(
+                    current_image, result.canonical
                 )
                 if result.canonical.status == "error" or not result.canonical.rows:
                     failed_count += 1
@@ -2641,6 +2751,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         *,
         preserve_confirmed: bool = False,
     ) -> bool:
+        image = self._apply_ocr_image_metadata(image, result)
         if result.status == "error" or not result.rows:
             message = (
                 "; ".join(result.warnings)
@@ -2967,6 +3078,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
     def _handle_ocr_result(
         self, image: InvoiceImage, invoice_id: str, result: OcrTableResult
     ) -> None:
+        image = self._apply_ocr_image_metadata(image, result)
         if result.status == "error" or not result.rows:
             message = (
                 "; ".join(result.warnings)
@@ -2978,6 +3090,36 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             QMessageBox.warning(self, "Kết quả OCR chưa dùng được", message)
             return
         self._apply_ocr_result(image, invoice_id, result)
+
+    def _apply_ocr_image_metadata(
+        self, image: InvoiceImage, result: OcrTableResult
+    ) -> InvoiceImage:
+        """Persist recognized date and the joined per-image header note."""
+        document_date = result.document_date.strip()
+        recognized_note = result.combined_note_text().strip()
+        if not document_date and not recognized_note:
+            return image
+        current = self.repository.get_image(image.id)
+        if current is None:
+            return image
+        selected = self._selected_image is not None and self._selected_image.id == image.id
+        existing_note = (
+            self.image_note_input.text().strip()
+            if selected
+            else current.note_text
+        )
+        updated = self.repository.update_image_metadata(
+            image.id,
+            document_date=document_date or current.document_date,
+            note_text=recognized_note or existing_note,
+        )
+        if updated is None:
+            return current
+        self._refresh_image_entry(updated)
+        if selected:
+            self._selected_image = updated
+            self._load_image_metadata(updated)
+        return updated
 
     def _matched_ocr_rows(
         self, result: OcrTableResult

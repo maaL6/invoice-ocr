@@ -471,6 +471,14 @@ MIGRATIONS: tuple[str, ...] = (
 
     PRAGMA foreign_keys = ON;
     """,
+    """
+    ALTER TABLE invoices
+        ADD COLUMN use_image_dates INTEGER NOT NULL DEFAULT 0;
+    """,
+    """
+    ALTER TABLE invoices
+        ADD COLUMN use_image_notes INTEGER NOT NULL DEFAULT 0;
+    """,
 )
 
 
@@ -494,6 +502,12 @@ _COMPATIBLE_COLUMN_MIGRATIONS: dict[int, tuple[tuple[str, str, str], ...]] = {
     ),
     14: (
         ("invoice_items", "price_overridden", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    16: (
+        ("invoices", "use_image_dates", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    17: (
+        ("invoices", "use_image_notes", "INTEGER NOT NULL DEFAULT 0"),
     ),
 }
 

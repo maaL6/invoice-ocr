@@ -23,6 +23,37 @@ from app.domain.product import (
 )
 
 
+def _decimal_value(value: str, *, money: bool = False) -> Decimal | None:
+    """Parse user-entered quantities and Vietnamese-formatted money values."""
+    normalized = value.strip().replace(" ", "")
+    if not normalized:
+        return None
+    if "," in normalized and "." in normalized:
+        decimal_separator = "," if normalized.rfind(",") > normalized.rfind(".") else "."
+        thousands_separator = "." if decimal_separator == "," else ","
+        normalized = normalized.replace(thousands_separator, "")
+        normalized = normalized.replace(decimal_separator, ".")
+    elif "," in normalized:
+        groups = normalized.lstrip("+-").split(",")
+        if len(groups) > 2 and all(len(group) == 3 for group in groups[1:]):
+            normalized = normalized.replace(",", "")
+        else:
+            normalized = normalized.replace(",", ".")
+    elif "." in normalized and money:
+        groups = normalized.lstrip("+-").split(".")
+        if len(groups) > 1 and all(len(group) == 3 for group in groups[1:]):
+            normalized = normalized.replace(".", "")
+    try:
+        return Decimal(normalized)
+    except InvalidOperation:
+        return None
+
+
+def _format_decimal(value: Decimal) -> str:
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 class ProductRepository:
     """Invoice-scoped product catalog backed by a global OCR alias vocabulary.
 
@@ -119,9 +150,11 @@ class ProductRepository:
         import_id = str(uuid4())
         now = utc_now()
         created = updated = unchanged = price_changes = removed = 0
+        relinked = repriced = 0
         source_name = Path(source_path).name
         scope, scope_params = self._scope()
-        incoming_keys = {row.product_key for row in rows}
+        previous_codes: dict[str, str] = {}
+        linked_items: list[sqlite3.Row] = []
         with self.database.connect() as connection:
             if self._invoice_id is not None:
                 exists = connection.execute(
@@ -129,6 +162,34 @@ class ProductRepository:
                 ).fetchone()
                 if exists is None:
                     raise ValueError("Hồ sơ đang mở không còn tồn tại.")
+            if replace_catalog:
+                previous_rows = connection.execute(
+                    f"SELECT id, product_key, code FROM products WHERE {scope}",
+                    scope_params,
+                ).fetchall()
+                previous_codes = {
+                    str(row["product_key"]): str(row["code"])
+                    for row in previous_rows
+                }
+                removed = len(previous_rows)
+                if self._invoice_id is not None and previous_rows:
+                    linked_items = connection.execute(
+                        """
+                        SELECT ii.id, p.product_key, ii.actual_quantity,
+                               ii.requested_quantity, ii.amount
+                        FROM invoice_items ii
+                        JOIN products p ON p.id = ii.product_id
+                        WHERE ii.invoice_id = ? AND p.invoice_id = ?
+                        """,
+                        (self._invoice_id, self._invoice_id),
+                    ).fetchall()
+                connection.execute(
+                    "DELETE FROM product_imports WHERE invoice_id = ?"
+                    if self._invoice_id is not None
+                    else "DELETE FROM product_imports WHERE invoice_id IS NULL",
+                    (self._invoice_id,) if self._invoice_id is not None else (),
+                )
+                connection.execute(f"DELETE FROM products WHERE {scope}", scope_params)
             connection.execute(
                 """
                 INSERT INTO product_imports(
@@ -201,7 +262,9 @@ class ProductRepository:
                 ).fetchone()
                 if existing is None:
                     product_id = str(uuid4())
-                    code = self._next_product_code(connection, now)
+                    code = previous_codes.get(imported.product_key)
+                    if not code:
+                        code = self._next_product_code(connection, now)
                     connection.execute(
                         """
                         INSERT INTO products(
@@ -321,19 +384,48 @@ class ProductRepository:
                         ),
                     )
                     price_changes += 1
-            if replace_catalog:
-                stale_rows = connection.execute(
-                    f"SELECT id FROM products WHERE {scope} AND product_key NOT IN "
-                    f"({','.join('?' for _ in incoming_keys)})",
-                    (*scope_params, *sorted(incoming_keys)),
-                ).fetchall()
-                stale_ids = [str(row["id"]) for row in stale_rows]
-                if stale_ids:
-                    connection.execute(
-                        f"DELETE FROM products WHERE id IN ({','.join('?' for _ in stale_ids)})",
-                        stale_ids,
+            if replace_catalog and linked_items:
+                current_products = {
+                    str(row["product_key"]): row
+                    for row in connection.execute(
+                        f"SELECT id, product_key, unit_price FROM products WHERE {scope}",
+                        scope_params,
+                    ).fetchall()
+                }
+                for linked in linked_items:
+                    product = current_products.get(str(linked["product_key"]))
+                    if product is None:
+                        continue
+                    unit_price = str(product["unit_price"] or "")
+                    quantity = _decimal_value(
+                        str(
+                            linked["actual_quantity"]
+                            or linked["requested_quantity"]
+                            or ""
+                        )
                     )
-                    removed = len(stale_ids)
+                    price = _decimal_value(unit_price, money=True)
+                    amount = (
+                        _format_decimal(quantity * price)
+                        if quantity is not None and price is not None
+                        else ""
+                    )
+                    connection.execute(
+                        """
+                        UPDATE invoice_items
+                        SET product_id = ?, unit_price = ?, amount = ?, price_overridden = 0
+                        WHERE id = ? AND invoice_id = ?
+                        """,
+                        (
+                            str(product["id"]),
+                            unit_price,
+                            amount,
+                            str(linked["id"]),
+                            self._invoice_id,
+                        ),
+                    )
+                    relinked += 1
+                    repriced += 1
             connection.execute(
                 """
                 UPDATE product_imports
@@ -344,7 +436,14 @@ class ProductRepository:
                 (created, updated, unchanged, price_changes, removed, import_id),
             )
         return ProductImportResult(
-            import_id, created, updated, unchanged, price_changes, removed
+            import_id,
+            created,
+            updated,
+            unchanged,
+            price_changes,
+            removed,
+            relinked,
+            repriced,
         )
 
     def add_alias(

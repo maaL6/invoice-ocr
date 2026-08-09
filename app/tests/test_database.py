@@ -24,13 +24,18 @@ class InvoiceRepositoryTest(unittest.TestCase):
 
     def test_create_save_open_and_delete_invoice(self) -> None:
         invoice = self.repository.create()
-        updated = invoice.with_updates(document_number="HD-001", seller="Công ty A")
+        updated = invoice.with_updates(
+            document_number="HD-001",
+            seller="Công ty A",
+            use_image_notes=1,
+        )
         saved = self.repository.save(updated)
 
         loaded = self.repository.get(invoice.id)
         self.assertIsNotNone(loaded)
         self.assertEqual("HD-001", loaded.document_number)
         self.assertEqual("Công ty A", loaded.seller)
+        self.assertEqual(1, loaded.use_image_notes)
         self.assertEqual(saved.updated_at, loaded.updated_at)
 
     def test_unnamed_invoices_receive_numbered_default_names(self) -> None:

@@ -15,7 +15,8 @@ from app.services.image_processing import (
 )
 
 
-OCR_PREPROCESS_VERSION = "document-auto-crop/1"
+OCR_PREPROCESS_VERSION = "document-auto-crop-header-metadata/3"
+OCR_CROP_TOP_EXTENSION_RATIO = 0.36
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +168,36 @@ class ImageService:
             self.absolute_path(image), rotation=rotation
         )
 
+    @staticmethod
+    def _expand_ocr_crop_upward(
+        points: tuple[tuple[float, float], ...],
+    ) -> tuple[tuple[float, float], ...]:
+        """Keep the title/date when document detection locks onto the table.
+
+        Export forms contain a large rectangular product table that can be
+        mistaken for the paper boundary, especially when the paper itself
+        reaches outside the photo. Extending each top corner away from its
+        corresponding bottom corner makes the margin scale with the detected
+        table/page instead of depending on absolute image pixels.
+        """
+        if len(points) != 4:
+            return points
+        top_left, top_right, bottom_right, bottom_left = points
+
+        def extend(
+            top: tuple[float, float], bottom: tuple[float, float]
+        ) -> tuple[float, float]:
+            x = top[0] + (top[0] - bottom[0]) * OCR_CROP_TOP_EXTENSION_RATIO
+            y = top[1] + (top[1] - bottom[1]) * OCR_CROP_TOP_EXTENSION_RATIO
+            return (min(1.0, max(0.0, x)), min(1.0, max(0.0, y)))
+
+        return (
+            extend(top_left, bottom_left),
+            extend(top_right, bottom_right),
+            bottom_right,
+            bottom_left,
+        )
+
     def save_rotation(self, image: InvoiceImage, rotation: int) -> InvoiceImage:
         """Persist rotation without exposing or retaining an editable crop."""
         previous_processed = self.display_path(image) if image.processed_relative_path else None
@@ -214,9 +245,10 @@ class ImageService:
                 rotation=current.rotation,
                 fallback_to_full_frame=False,
             )
+            ocr_points = self._expand_ocr_crop_upward(points)
             recipe = ImageEditRecipe(
                 rotation=current.rotation,
-                crop_points=points,
+                crop_points=ocr_points,
                 preset="original",
             )
             target = self.absolute_path(current).parent / f"ocr-input-{fingerprint[:16]}.jpg"

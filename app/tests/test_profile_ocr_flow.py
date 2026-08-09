@@ -11,6 +11,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QImage  # noqa: E402
+from PySide6.QtCore import QDate  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from app.database.connection import Database  # noqa: E402
@@ -161,7 +162,14 @@ class ProfileOcrFlowTest(unittest.TestCase):
             ),
         )
         return OcrRunResult(
-            canonical=OcrTableResult(status="success", rows=rows),
+            canonical=OcrTableResult(
+                status="success",
+                rows=rows,
+                document_date="2026-07-26",
+                recipient_name="C.Phương Anh",
+                recipient_department="T4N7T",
+                export_reason="",
+            ),
             exchange=ApiExchange(
                 status_code=200,
                 elapsed_ms=42,
@@ -203,7 +211,11 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertIsNotNone(stored)
         assert stored is not None
         self.assertEqual("review", stored.ocr_status)
+        self.assertEqual("2026-07-26", stored.document_date)
+        self.assertEqual("C.Phương Anh T4N7T", stored.note_text)
         self.assertAlmostEqual(0.8, stored.ocr_confidence or 0)
+        self.assertEqual(QDate(2026, 7, 26), self.window.image_date_input.date())
+        self.assertEqual("C.Phương Anh T4N7T", self.window.image_note_input.text())
 
         payload = self.repository.get_image_ocr_payload(image.id)
         self.assertIsNotNone(payload)

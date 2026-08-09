@@ -127,11 +127,73 @@ class ScopedProductCatalogTest(unittest.TestCase):
         )
         saved = self.invoices.list_items(self.invoice_a.id)[0]
 
-        self.assertEqual(1, result.removed)
+        self.assertEqual(2, result.removed)
         self.assertIsNone(saved.product_id)
         self.assertEqual("Bút bi xanh", saved.description)
         self.assertEqual("5000", saved.unit_price)
         self.assertEqual("10000", saved.amount)
+
+    def test_replacing_catalog_recreates_and_reprices_linked_rows_in_one_profile(self) -> None:
+        self.catalog_a.import_rows(
+            [self._paper("70000")], source_path="old-a.xlsx", sheet_name="Data"
+        )
+        self.catalog_b.import_rows(
+            [self._paper("99000")], source_path="old-b.xlsx", sheet_name="Data"
+        )
+        old_product_a = self.catalog_a.list_all()[0]
+        product_b = self.catalog_b.list_all()[0]
+        self.invoices.replace_items(
+            self.invoice_a.id,
+            [
+                InvoiceItem(
+                    id="priced-row-a",
+                    invoice_id=self.invoice_a.id,
+                    image_id="",
+                    line_number=1,
+                    description="Tên sản phẩm đã nhập trong hóa đơn",
+                    product_code=old_product_a.code,
+                    unit="Ram",
+                    actual_quantity="2",
+                    unit_price="70000",
+                    amount="140000",
+                    product_id=old_product_a.id,
+                    price_overridden=1,
+                )
+            ],
+        )
+
+        result = self.catalog_a.import_rows(
+            [self._paper("72000")],
+            source_path="new-a.xlsx",
+            sheet_name="Data",
+            replace_catalog=True,
+        )
+
+        new_product_a = self.catalog_a.list_all()[0]
+        saved = self.invoices.list_items(self.invoice_a.id)[0]
+        self.assertNotEqual(old_product_a.id, new_product_a.id)
+        self.assertEqual(old_product_a.code, new_product_a.code)
+        self.assertEqual(1, result.removed)
+        self.assertEqual(1, result.relinked)
+        self.assertEqual(1, result.repriced)
+        self.assertEqual(new_product_a.id, saved.product_id)
+        self.assertEqual("Tên sản phẩm đã nhập trong hóa đơn", saved.description)
+        self.assertEqual("72000", saved.unit_price)
+        self.assertEqual("144000", saved.amount)
+        self.assertEqual(0, saved.price_overridden)
+        self.assertEqual("99000", self.catalog_b.list_all()[0].unit_price)
+        self.assertEqual(product_b.id, self.catalog_b.list_all()[0].id)
+        with self.database.connect() as connection:
+            imports_a = connection.execute(
+                "SELECT COUNT(*) FROM product_imports WHERE invoice_id = ?",
+                (self.invoice_a.id,),
+            ).fetchone()[0]
+            imports_b = connection.execute(
+                "SELECT COUNT(*) FROM product_imports WHERE invoice_id = ?",
+                (self.invoice_b.id,),
+            ).fetchone()[0]
+        self.assertEqual(1, imports_a)
+        self.assertEqual(1, imports_b)
 
     def test_deleting_invoice_cascades_catalog_but_preserves_global_alias_knowledge(self) -> None:
         self.catalog_a.import_rows(
