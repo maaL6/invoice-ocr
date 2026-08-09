@@ -37,6 +37,7 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.repository = InvoiceRepository(self.database)
         service = ImageService(root / "data", self.repository)
         self.window = MainWindow(self.repository, service, data_dir=root)
+        self.window._create_invoice()
         self.window.product_repository.import_rows(
             [
                 ProductImportRow(1, "Giấy A4", unit="Ram", unit_price="70000"),
@@ -118,7 +119,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIs(self.window.editor.parentWidget(), self.window.splitter.widget(2))
 
     def test_exact_match_is_applied_automatically_and_audited(self) -> None:
-        self.window._create_invoice()
         self._set_row(0, "Giấy A4", "2", "70000")
         model = self.window.editor.model
         selected = model.index(0, model.column_for_key("description"))
@@ -140,7 +140,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertEqual(selected, self.window.editor.table.currentIndex())
 
     def test_manual_catalog_price_override_is_red_and_recalculates_amount(self) -> None:
-        self.window._create_invoice()
         self._set_row(0, "Giấy A4", "2", "70000")
         self._run_review_sync()
         model = self.window.editor.model
@@ -159,7 +158,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("khác giá niêm yết", tooltip)
 
     def test_catalog_price_difference_without_manual_edit_stays_yellow(self) -> None:
-        self.window._create_invoice()
         product = self._product("Giấy A4")
         self.window.editor.set_invoice_items(
             self.window.current_invoice.id,
@@ -189,7 +187,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("khác giá niêm yết", tooltip)
 
     def test_score_between_80_and_90_is_auto_applied_with_yellow_review(self) -> None:
-        self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
                 {
@@ -213,7 +210,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("Hãy kiểm tra lại sản phẩm này", tooltip)
 
     def test_unknown_product_is_highlighted_inline(self) -> None:
-        self.window._create_invoice()
         self._set_row(0, "Máy khoan bê tông XYZ", "1", "9999")
 
         self._run_review_sync()
@@ -226,7 +222,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("1 dòng cần xem lại", self.window.editor.review_status.text())
 
     def test_medium_match_is_auto_applied_but_stays_yellow_until_confirmed(self) -> None:
-        self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
                 {
@@ -270,7 +265,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         )
 
     def test_enter_confirms_yellow_product_and_turns_row_white(self) -> None:
-        self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
                 {
@@ -296,7 +290,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         )
 
     def test_medium_match_stays_yellow_when_audit_data_is_also_missing(self) -> None:
-        self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
                 {
@@ -315,7 +308,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("Thiếu dữ liệu", tooltip)
 
     def test_missing_quantity_is_highlighted_after_auto_match(self) -> None:
-        self.window._create_invoice()
         self._set_row(0, "Giấy A4")
 
         self._run_review_sync()
@@ -326,7 +318,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("Thiếu dữ liệu", tooltip)
 
     def test_edit_invalidates_in_flight_result_before_debounce(self) -> None:
-        self.window._create_invoice()
         self._set_row(0, "Giấy A4", "2", "70000")
 
         captured: list[tuple] = []
@@ -355,7 +346,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertTrue(self.window._review_timer.isActive())
 
     def test_switching_invoice_discards_stale_background_result(self) -> None:
-        self.window._create_invoice()
         self._set_row(0, "Giấy A4", "2", "70000")
 
         captured: list[tuple] = []
@@ -380,7 +370,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertTrue(self.window._review_timer.isActive())
 
     def test_unconfirmed_ocr_product_fields_do_not_learn_alias_when_saved(self) -> None:
-        self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
                 {
@@ -410,7 +399,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIsNone(learned)
 
     def test_quantity_edit_does_not_learn_alias(self) -> None:
-        self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
                 {
@@ -434,7 +422,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         )
 
     def test_undoing_product_correction_does_not_learn_alias(self) -> None:
-        self.window._create_invoice()
         self.window.editor.apply_ocr_rows(
             [
                 {
@@ -467,7 +454,6 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         )
 
     def test_catalog_change_reloads_cache_and_schedules_a_new_check(self) -> None:
-        self.window._create_invoice()
         self._set_row(0, "Bàn phím cơ học 87 phím", "1", "150000")
         self._run_review_sync()
         self.assertIsNotNone(self._feedback(0)[0])

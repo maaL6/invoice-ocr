@@ -554,12 +554,12 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertEqual(2, len(self.repository.list_items(second.invoice_id, second.id)))
 
     def test_ocr_result_is_automatically_matched_before_showing_table(self) -> None:
+        image = self._prepare_invoice_with_image()
         self.window.product_repository.import_rows(
             [ProductImportRow(1, "Giấy A4", unit="Ram", unit_price="70000")],
             source_path="catalog.xlsx",
             sheet_name="Products",
         )
-        image = self._prepare_invoice_with_image()
         self.window._ocr_config = self._config()
         _FakeOcrApiClient.result = OcrRunResult(
             canonical=OcrTableResult(
@@ -592,6 +592,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertEqual("review", self.repository.get_image(image.id).ocr_status)  # type: ignore[union-attr]
 
     def test_correcting_auto_match_learns_original_ocr_text(self) -> None:
+        self._prepare_invoice_with_image()
         self.window.product_repository.import_rows(
             [
                 ProductImportRow(1, "Giấy A4", unit="Ram", unit_price="70000"),
@@ -600,7 +601,6 @@ class ProfileOcrFlowTest(unittest.TestCase):
             source_path="catalog.xlsx",
             sheet_name="Products",
         )
-        self._prepare_invoice_with_image()
         self.window._ocr_config = self._config()
         _FakeOcrApiClient.result = OcrRunResult(
             canonical=OcrTableResult(

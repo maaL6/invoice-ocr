@@ -18,7 +18,7 @@ class ProductCatalogTest(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         database = Database(Path(self.temp_dir.name) / "test.sqlite3")
         database.initialize()
-        self.repository = ProductRepository(database)
+        self.repository = ProductRepository(database, allow_unscoped=True)
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()

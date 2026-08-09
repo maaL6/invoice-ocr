@@ -295,6 +295,182 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE invoice_items ADD COLUMN price_overridden INTEGER NOT NULL DEFAULT 0;
     """,
+    """
+    -- Product catalog data is owned by one invoice.  OCR aliases are deliberately
+    -- global and point at a stable product_key, never at an invoice-local product id.
+    -- This development migration discards the former shared catalog; invoice rows
+    -- keep their captured text/prices but are unlinked from the removed products.
+    PRAGMA foreign_keys = OFF;
+
+    UPDATE invoice_items SET product_id = NULL;
+    DROP TABLE product_import_rows;
+    DROP TABLE product_price_history;
+    DROP TABLE product_aliases;
+    DROP TABLE products;
+    DROP TABLE product_imports;
+
+    CREATE TABLE product_concepts (
+        product_key TEXT PRIMARY KEY,
+        canonical_name TEXT NOT NULL,
+        normalized_name TEXT NOT NULL,
+        unit TEXT NOT NULL DEFAULT '',
+        specification TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE global_product_aliases (
+        id TEXT PRIMARY KEY,
+        product_key TEXT NOT NULL REFERENCES product_concepts(product_key),
+        alias_text TEXT NOT NULL,
+        normalized_alias TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
+        confidence REAL NOT NULL DEFAULT 1.0,
+        usage_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(product_key, normalized_alias)
+    );
+
+    CREATE INDEX idx_global_product_aliases_normalized
+        ON global_product_aliases(normalized_alias);
+
+    CREATE TABLE product_imports (
+        id TEXT PRIMARY KEY,
+        invoice_id TEXT REFERENCES invoices(id) ON DELETE CASCADE,
+        source_path TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        sheet_name TEXT NOT NULL,
+        imported_at TEXT NOT NULL,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        created_count INTEGER NOT NULL DEFAULT 0,
+        updated_count INTEGER NOT NULL DEFAULT 0,
+        unchanged_count INTEGER NOT NULL DEFAULT 0,
+        price_change_count INTEGER NOT NULL DEFAULT 0,
+        removed_count INTEGER NOT NULL DEFAULT 0,
+        import_mode TEXT NOT NULL DEFAULT 'merge'
+    );
+
+    CREATE INDEX idx_product_imports_invoice
+        ON product_imports(invoice_id, imported_at DESC);
+
+    CREATE TABLE products (
+        id TEXT PRIMARY KEY,
+        invoice_id TEXT REFERENCES invoices(id) ON DELETE CASCADE,
+        code TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        normalized_name TEXT NOT NULL,
+        product_key TEXT NOT NULL REFERENCES product_concepts(product_key),
+        category TEXT NOT NULL DEFAULT '',
+        unit TEXT NOT NULL DEFAULT '',
+        origin TEXT NOT NULL DEFAULT '',
+        specification TEXT NOT NULL DEFAULT '',
+        print_yield TEXT NOT NULL DEFAULT '',
+        unit_price TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        effective_date TEXT NOT NULL DEFAULT '',
+        source_import_id TEXT REFERENCES product_imports(id) ON DELETE SET NULL,
+        source_row INTEGER,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX idx_products_invoice_key
+        ON products(invoice_id, product_key) WHERE invoice_id IS NOT NULL;
+    CREATE UNIQUE INDEX idx_products_unscoped_key
+        ON products(product_key) WHERE invoice_id IS NULL;
+    CREATE INDEX idx_products_invoice_name
+        ON products(invoice_id, normalized_name);
+    CREATE INDEX idx_products_invoice_category
+        ON products(invoice_id, category, normalized_name);
+
+    CREATE TABLE product_price_history (
+        id TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        unit_price TEXT NOT NULL,
+        effective_date TEXT NOT NULL DEFAULT '',
+        source_import_id TEXT REFERENCES product_imports(id) ON DELETE SET NULL,
+        source_row INTEGER,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX idx_product_price_history_product
+        ON product_price_history(product_id, created_at DESC);
+
+    CREATE TABLE product_import_rows (
+        id TEXT PRIMARY KEY,
+        import_id TEXT NOT NULL REFERENCES product_imports(id) ON DELETE CASCADE,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        source_row INTEGER NOT NULL,
+        source_name TEXT NOT NULL,
+        product_key TEXT NOT NULL,
+        outcome TEXT NOT NULL
+    );
+
+    CREATE INDEX idx_product_import_rows_import
+        ON product_import_rows(import_id, source_row);
+    CREATE INDEX idx_product_import_rows_product
+        ON product_import_rows(product_id, import_id);
+
+    CREATE TABLE invoice_items_scoped_catalog (
+        id TEXT PRIMARY KEY,
+        invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        image_id TEXT NOT NULL DEFAULT '',
+        line_number INTEGER NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        product_code TEXT NOT NULL DEFAULT '',
+        unit TEXT NOT NULL DEFAULT '',
+        requested_quantity TEXT NOT NULL DEFAULT '',
+        actual_quantity TEXT NOT NULL DEFAULT '',
+        unit_price TEXT NOT NULL DEFAULT '',
+        amount TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
+        ocr_source_text TEXT NOT NULL DEFAULT '',
+        price_overridden INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(invoice_id, image_id, line_number)
+    );
+
+    INSERT INTO invoice_items_scoped_catalog (
+        id, invoice_id, image_id, line_number, description, product_code, unit,
+        requested_quantity, actual_quantity, unit_price, amount, notes,
+        product_id, ocr_source_text, price_overridden
+    )
+    SELECT
+        id, invoice_id, image_id, line_number, description, product_code, unit,
+        requested_quantity, actual_quantity, unit_price, amount, notes,
+        NULL, ocr_source_text, price_overridden
+    FROM invoice_items;
+
+    DROP TABLE invoice_items;
+    ALTER TABLE invoice_items_scoped_catalog RENAME TO invoice_items;
+    CREATE INDEX idx_invoice_items_invoice ON invoice_items(invoice_id, line_number);
+    CREATE INDEX idx_invoice_items_product ON invoice_items(product_id);
+    CREATE INDEX idx_invoice_items_image ON invoice_items(image_id);
+
+    CREATE TRIGGER trg_invoice_items_product_scope_insert
+    BEFORE INSERT ON invoice_items
+    WHEN NEW.product_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM products p
+        WHERE p.id = NEW.product_id AND p.invoice_id = NEW.invoice_id
+    )
+    BEGIN
+        SELECT RAISE(ABORT, 'product does not belong to invoice catalog');
+    END;
+
+    CREATE TRIGGER trg_invoice_items_product_scope_update
+    BEFORE UPDATE OF product_id, invoice_id ON invoice_items
+    WHEN NEW.product_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM products p
+        WHERE p.id = NEW.product_id AND p.invoice_id = NEW.invoice_id
+    )
+    BEGIN
+        SELECT RAISE(ABORT, 'product does not belong to invoice catalog');
+    END;
+
+    PRAGMA foreign_keys = ON;
+    """,
 )
 
 

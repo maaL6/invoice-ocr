@@ -169,11 +169,12 @@ alias sau khi ảnh đã được xác nhận rồi người dùng bấm **Lưu*
 - Ctrl+Z/Ctrl+Y hoàn tác và làm lại; dán hoặc xóa nhiều ô được tính là một thao tác.
 - Tự tính thành tiền khi có số lượng thực xuất và đơn giá.
 - Có API `apply_ocr_rows()` để nhận các dòng dữ liệu có cấu trúc từ OCR sau này.
-- Có danh mục sản phẩm dùng chung, tìm kiếm được cả khi gõ không dấu.
+- Mỗi hồ sơ có một danh mục sản phẩm/báo giá riêng; chuyển hồ sơ sẽ đổi toàn bộ
+  phạm vi tìm kiếm, gợi ý và đối chiếu giá. Xóa hồ sơ sẽ xóa danh mục đi kèm.
 - Nhập bảng giá `.xlsx`/`.xlsm` qua bước xem trước, tự nhận diện nhóm, tên, đơn vị,
   xuất xứ, quy cách, đơn giá và ghi chú từ file mẫu nhiều vùng tiêu đề.
-- Import lại cùng sản phẩm sẽ cập nhật dữ liệu, giữ lịch sử giá và không xóa thông tin
-  đang có khi ô tương ứng trong file mới bị bỏ trống.
+- Import lại có thể thay thế toàn bộ báo giá hoặc gộp/cập nhật; cùng sản phẩm sẽ giữ
+  lịch sử giá và không xóa thông tin đang có khi ô tương ứng trong file mới bị bỏ trống.
 - Chọn sản phẩm từ danh mục để tự điền tên/quy cách, mã nội bộ, đơn vị và đơn giá
   vào bảng mặt hàng; liên kết `product_id` được giữ khi lưu hồ sơ.
 - Khi sửa cột tên trên bảng chính, danh sách gợi ý chỉ hiển thị tên sản phẩm;
@@ -181,15 +182,17 @@ alias sau khi ảnh đã được xác nhận rồi người dùng bấm **Lưu*
 - Có thể nhập tên tự do. Sửa tên của dòng đã liên kết sẽ bỏ `product_id` nhưng giữ
   nguyên mã, đơn vị và giá để tránh mất dữ liệu ngoài ý muốn.
 - Mã nội bộ được cấp tuần tự theo dạng `SP-000001` và không thay đổi khi import lại.
-- Lưu tên chuẩn hóa và bí danh đã xác nhận để làm nền cho ánh xạ tên sản phẩm OCR.
+- Alias OCR đã xác nhận được dùng chung theo `product_key`, nhưng kết quả gợi ý cuối
+  cùng luôn phải tồn tại trong danh mục của hồ sơ đang mở và dùng giá của hồ sơ đó.
 - Cảnh báo khi rời hồ sơ có thay đổi chưa lưu.
 
 ## Nhập bảng giá sản phẩm
 
-1. Bấm **Danh mục sản phẩm** trên thanh công cụ.
+1. Tạo hoặc mở hồ sơ, sau đó bấm **Danh mục sản phẩm** trên thanh công cụ.
 2. Chọn **Nhập từ Excel…** và chọn file `.xlsx`/`.xlsm`.
 3. Kiểm tra các dòng hợp lệ, cảnh báo và dòng bị bỏ qua trong màn hình xem trước.
-4. Xác nhận import. Khi nhập hóa đơn, bấm **Tra sản phẩm…** để tìm và tự điền dữ liệu.
+4. Nếu hồ sơ đã có báo giá, chọn **Thay thế** hoặc **Gộp/cập nhật**.
+5. Xác nhận import. Khi nhập hóa đơn, bấm **Tra sản phẩm…** để tìm và tự điền dữ liệu.
 
 File Excel `.xls` đời cũ chưa được đọc trực tiếp; hãy mở và lưu lại thành `.xlsx` trước khi nhập.
 

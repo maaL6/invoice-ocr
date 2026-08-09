@@ -42,7 +42,7 @@ def create_ocr_lab_window(data_dir: Path | None = None) -> OcrLabWindow:
     database.initialize()
     return OcrLabWindow(
         ApiProfileStore(resolved_dir / "api_profiles.json"),
-        product_repository=ProductRepository(database),
+        product_repository=ProductRepository(database, allow_unscoped=True),
         session_store=OcrSessionStore(database),
     )
 

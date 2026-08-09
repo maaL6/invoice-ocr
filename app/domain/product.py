@@ -51,6 +51,7 @@ class Product:
     name: str
     normalized_name: str
     product_key: str
+    invoice_id: str | None = None
     category: str = ""
     unit: str = ""
     origin: str = ""
@@ -90,6 +91,7 @@ class ProductImportResult:
     updated: int
     unchanged: int
     price_changes: int
+    removed: int = 0
 
 
 def normalize_price(value: object) -> str | None:

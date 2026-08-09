@@ -974,6 +974,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("Vật tư từ bảng", self.window.editor.model.data(reloaded))
 
     def test_catalog_product_fills_and_persists_invoice_row(self) -> None:
+        self.window._create_invoice()
         self.window.product_repository.import_rows(
             [
                 ProductImportRow(
@@ -990,7 +991,6 @@ class MainWindowWorkflowTest(unittest.TestCase):
             sheet_name="Bảng giá",
         )
         product = self.window.product_repository.list_all()[0]
-        self.window._create_invoice()
         invoice_id = self.window.current_invoice.id
 
         self.assertTrue(self.window.editor.apply_product(product))
@@ -1009,6 +1009,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("98000", item.unit_price)
 
     def test_editing_linked_product_name_unlinks_without_clearing_values(self) -> None:
+        self.window._create_invoice()
         self.window.product_repository.import_rows(
             [
                 ProductImportRow(
@@ -1022,7 +1023,6 @@ class MainWindowWorkflowTest(unittest.TestCase):
             sheet_name="Bảng giá",
         )
         product = self.window.product_repository.list_all()[0]
-        self.window._create_invoice()
         self.window.editor.apply_product(product)
         model = self.window.editor.model
         description = model.index(0, model.column_for_key("description"))
@@ -1036,6 +1036,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("70000", item.unit_price)
 
     def test_inline_product_suggestion_shows_name_only_and_applies_four_fields(self) -> None:
+        self.window._create_invoice()
         self.window.product_repository.import_rows(
             [
                 ProductImportRow(
@@ -1049,7 +1050,6 @@ class MainWindowWorkflowTest(unittest.TestCase):
             sheet_name="Bảng giá",
         )
         product = self.window.product_repository.list_all()[0]
-        self.window._create_invoice()
         self.window.show()
         self.app.processEvents()
         model = self.window.editor.model
@@ -1092,12 +1092,12 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("#dceeff", ProductSuggestionDelegate.SELECTED_BACKGROUND_COLOR.name())
 
     def test_escape_closes_suggestions_before_canceling_cell_edit(self) -> None:
+        self.window._create_invoice()
         self.window.product_repository.import_rows(
             [ProductImportRow(source_row=1, name="Giấy A4", unit="Ram", unit_price="70000")],
             source_path="bang-gia.xlsx",
             sheet_name="Bảng giá",
         )
-        self.window._create_invoice()
         self.window.show()
         self.app.processEvents()
         model = self.window.editor.model
@@ -1121,6 +1121,7 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertFalse(editor.isHidden())
 
     def test_duplicate_suggestion_name_requires_variant_confirmation(self) -> None:
+        self.window._create_invoice()
         self.window.product_repository.import_rows(
             [
                 ProductImportRow(1, "Laser HP (CF283A)", unit="Hộp", unit_price="2389000"),
@@ -1129,7 +1130,6 @@ class MainWindowWorkflowTest(unittest.TestCase):
             source_path="bang-gia.xlsx",
             sheet_name="Bảng giá",
         )
-        self.window._create_invoice()
         self.window.show()
         self.app.processEvents()
         model = self.window.editor.model

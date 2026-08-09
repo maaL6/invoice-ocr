@@ -96,7 +96,7 @@ class OcrLabUiTest(unittest.TestCase):
         self.api_client = _FakeApiClient()
         database = Database(root / "ocr-lab.sqlite3")
         database.initialize()
-        self.product_repository = ProductRepository(database)
+        self.product_repository = ProductRepository(database, allow_unscoped=True)
         self.session_store = OcrSessionStore(database)
         self.window = OcrLabWindow(
             ApiProfileStore(root / "profiles.json"),

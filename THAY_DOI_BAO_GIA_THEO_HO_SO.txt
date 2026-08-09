@@ -1,0 +1,115 @@
+THAY ĐỔI: DANH MỤC SẢN PHẨM / BÁO GIÁ RIÊNG THEO HỒ SƠ
+Ngày thực hiện: 09/08/2026
+
+1. YÊU CẦU
+
+- Trước đây Danh mục sản phẩm được dùng chung cho toàn bộ hồ sơ.
+- Sau thay đổi, mỗi hồ sơ có một Danh mục sản phẩm/báo giá riêng.
+- Xóa hồ sơ sẽ xóa toàn bộ danh mục, lịch sử giá và lịch sử nhập báo giá đi kèm.
+- Alias OCR vẫn được dùng chung toàn chương trình.
+
+2. CẤU TRÚC DATABASE
+
+- products được gắn với invoice_id.
+- product_imports được gắn với invoice_id.
+- product_price_history và product_import_rows phụ thuộc vào sản phẩm/import của hồ sơ.
+- Mỗi product_key chỉ được xuất hiện một lần trong cùng một hồ sơ.
+- Cùng product_key có thể tồn tại ở nhiều hồ sơ với product_id và đơn giá khác nhau.
+- Thêm product_concepts để lưu định danh sản phẩm logic dùng chung.
+- Thêm global_product_aliases để lưu alias OCR dùng chung theo product_key.
+- Thêm trigger database ngăn một dòng chứng từ liên kết với sản phẩm thuộc hồ sơ khác.
+- invoice_items.product_id dùng ON DELETE SET NULL để giữ nội dung dòng khi sản phẩm
+  bị loại khỏi báo giá.
+
+3. GỢI Ý SẢN PHẨM VÀ ALIAS
+
+- Alias không trỏ trực tiếp tới product_id của một hồ sơ.
+- Alias trỏ tới product_key dùng chung.
+- Khi nhận diện alias, chương trình chỉ tìm product_key tương ứng trong báo giá của
+  hồ sơ đang mở.
+- Nếu hồ sơ có sản phẩm, chương trình dùng sản phẩm và đơn giá của hồ sơ đó.
+- Nếu alias đã được nhận diện nhưng báo giá hiện tại không có sản phẩm, chương trình
+  hiển thị cảnh báo và không lấy sản phẩm/đơn giá từ hồ sơ khác.
+- Alias chỉ được học sau khi người dùng chọn sản phẩm, xác nhận ảnh và lưu hồ sơ.
+- Một alias có thể có nhiều cách hiểu; chương trình dùng quy cách, model, đơn vị và
+  ngữ cảnh để phân biệt.
+- Xóa hồ sơ không xóa alias toàn cục.
+
+4. GIAO DIỆN VÀ LUỒNG SỬ DỤNG
+
+- Nút Danh mục sản phẩm bị khóa khi chưa mở hồ sơ.
+- Cửa sổ Danh mục sản phẩm hiển thị tên hồ sơ hiện tại.
+- Khi chuyển hồ sơ, repository và cache matcher chuyển sang danh mục của hồ sơ mới.
+- Không cho nhập báo giá khi chưa mở hồ sơ.
+- Khi hồ sơ đã có báo giá, người dùng được chọn:
+  + Thay thế: loại bỏ sản phẩm không còn trong file mới.
+  + Gộp/cập nhật: giữ sản phẩm cũ, cập nhật sản phẩm trùng và thêm sản phẩm mới.
+- Khi thay thế báo giá, dòng chứng từ tham chiếu sản phẩm bị loại vẫn giữ nguyên tên,
+  mã, số lượng, đơn giá và thành tiền; chỉ product_id được đặt về NULL.
+- Giá đã được người dùng sửa thủ công vẫn được giữ nguyên.
+
+5. XÓA HỒ SƠ
+
+- Xóa hồ sơ sẽ tự động xóa:
+  + Sản phẩm thuộc hồ sơ.
+  + Lịch sử nhập báo giá của hồ sơ.
+  + Lịch sử giá của các sản phẩm thuộc hồ sơ.
+  + Các dòng lịch sử import liên quan.
+- Alias toàn cục và file Excel gốc bên ngoài chương trình không bị xóa.
+
+6. MIGRATION DATABASE LOCAL
+
+- Migration mới nâng database từ version 14 lên version 15.
+- Danh mục sản phẩm dùng chung cũ bị xóa vì database hiện tại chỉ là dữ liệu test.
+- Hồ sơ, ảnh, OCR và các dòng chứng từ hiện có vẫn được giữ nguyên.
+- Liên kết product_id cũ được đặt về NULL để không trỏ sai sang cấu trúc mới.
+- Migration đã được thử trên bản sao database local:
+  + Giữ nguyên 3 hồ sơ.
+  + Giữ nguyên 73 dòng chứng từ.
+  + Không có lỗi foreign key.
+
+7. KIỂM THỬ VỚI HAI FILE BÁO GIÁ THẬT
+
+- sample_data/BAO-GIA-Q3.26-124-HQV.xlsx:
+  + 280 sản phẩm sau khi loại khóa trùng.
+- sample_data/BAO-GIA-Q4.25-124-HQV.xlsx:
+  + 271 sản phẩm sau khi loại khóa trùng.
+- Có 261 product_key xuất hiện trong cả hai file.
+- Có 81 sản phẩm chung nhưng khác đơn giá.
+- Các đơn giá khác nhau vẫn được trả đúng theo từng hồ sơ.
+- Alias học ở hồ sơ Q3 được sử dụng tại hồ sơ Q4 nếu Q4 có cùng product_key.
+- Alias không làm rò rỉ sản phẩm từ hồ sơ Q3 sang hồ sơ Q4.
+
+8. EDGE CASES ĐÃ KIỂM TRA
+
+- Hai hồ sơ có cùng sản phẩm nhưng khác đơn giá.
+- Không thể lấy product_id của hồ sơ khác.
+- Database từ chối liên kết chéo sản phẩm giữa hai hồ sơ.
+- Alias toàn cục hoạt động với sản phẩm có cùng product_key.
+- Alias nhận diện sản phẩm không tồn tại trong báo giá hiện tại.
+- Thay báo giá làm mất một sản phẩm đang được dòng chứng từ tham chiếu.
+- Xóa hồ sơ chỉ xóa danh mục của hồ sơ đó.
+- Xóa hồ sơ không xóa alias toàn cục.
+- Chuyển hồ sơ trong lúc background matcher đang chạy.
+- Lưu nhiều hồ sơ đang có bản nháp và học alias đúng phạm vi từng hồ sơ.
+- OCR API Lab tiếp tục sử dụng danh mục thử nghiệm độc lập.
+
+9. KẾT QUẢ TEST
+
+- Toàn bộ test suite: 221 test thành công.
+- 1 test cũ được skip vì file tham chiếu cũ không tồn tại trong checkout.
+- Python compileall: thành công.
+- git diff --check: không phát hiện lỗi whitespace.
+
+10. CÁC FILE CODE CHÍNH ĐÃ THAY ĐỔI
+
+- app/database/migrations.py
+- app/database/product_repository.py
+- app/domain/product.py
+- app/services/product_matcher.py
+- app/ui/main_window.py
+- app/ui/product_catalog.py
+- app/ocr_lab/main.py
+- app/tests/test_scoped_product_catalog.py
+- README.md
+

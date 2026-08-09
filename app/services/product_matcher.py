@@ -85,6 +85,7 @@ class _CatalogCache:
     choices: tuple[_CatalogChoice, ...]
     choice_texts: tuple[str, ...]
     exact_aliases: dict[str, tuple[_CatalogChoice, ...]]
+    known_global_aliases: frozenset[str]
 
 
 class ProductMatcher:
@@ -102,7 +103,7 @@ class ProductMatcher:
         self.repository = repository
         self.ok_threshold = ok_threshold
         self.warning_threshold = warning_threshold
-        self._cache = _CatalogCache((), (), {})
+        self._cache = _CatalogCache((), (), {}, frozenset())
         self.reload_cache()
 
     @property
@@ -125,6 +126,7 @@ class ProductMatcher:
             choices,
             tuple(choice.normalized_alias for choice in choices),
             {alias: tuple(items) for alias, items in exact.items()},
+            self.repository.list_global_aliases(),
         )
 
     def learn(self, raw_text: str, product_id: str) -> ProductMatchResult:
@@ -166,8 +168,13 @@ class ProductMatcher:
         if not normalized:
             return ProductMatchResult(raw_text, normalized, MATCH_UNKNOWN, "EMPTY", 0.0)
         if not cache.choices:
+            match_type = (
+                "ALIAS_NOT_IN_CATALOG"
+                if normalized in cache.known_global_aliases
+                else "NO_MASTER_DATA"
+            )
             return ProductMatchResult(
-                raw_text, normalized, MATCH_UNKNOWN, "NO_MASTER_DATA", 0.0
+                raw_text, normalized, MATCH_UNKNOWN, match_type, 0.0
             )
 
         exact_choices = cache.exact_aliases.get(normalized, ())
@@ -219,6 +226,15 @@ class ProductMatcher:
                 winner.product,
                 winner.matched_alias,
                 alternatives,
+            )
+
+        if normalized in cache.known_global_aliases:
+            return ProductMatchResult(
+                raw_text,
+                normalized,
+                MATCH_UNKNOWN,
+                "ALIAS_NOT_IN_CATALOG",
+                0.0,
             )
 
         extraction_limit = min(len(cache.choice_texts), max(24, limit * 6))

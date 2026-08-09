@@ -483,6 +483,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         self.catalog_action = QAction("Danh mục sản phẩm", self)
         self.catalog_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        self.catalog_action.setEnabled(False)
         self.catalog_action.triggered.connect(self._open_product_catalog)
 
         self.export_action = QAction(
@@ -534,7 +535,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.addToolBar(toolbar)
 
     def _open_product_catalog(self) -> None:
-        dialog = ProductCatalogDialog(self.product_repository, parent=self)
+        if self.current_invoice is None:
+            QMessageBox.information(
+                self, "Chưa có hồ sơ", "Hãy tạo hoặc mở một hồ sơ trước khi xem báo giá."
+            )
+            return
+        dialog = ProductCatalogDialog(
+            self.product_repository,
+            catalog_name=self.current_invoice.document_number,
+            parent=self,
+        )
         # Nhập Excel trong dialog phải nạp lại cache để lượt kiểm tra nền
         # không tiếp tục đối chiếu danh mục cũ.
         dialog.catalog_changed.connect(self._on_catalog_changed)
@@ -569,7 +579,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self._open_product_catalog()
             return
         dialog = ProductCatalogDialog(
-            self.product_repository, select_mode=True, parent=self
+            self.product_repository,
+            select_mode=True,
+            catalog_name=self.current_invoice.document_number,
+            parent=self,
         )
         # Dialog chọn cũng có nút "Nhập từ Excel…" nên vẫn phải nạp lại cache.
         dialog.catalog_changed.connect(self._on_catalog_changed)
@@ -625,10 +638,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if current is not None and current.id != product.id:
             answer = QMessageBox.question(
                 self,
-                "Alias đang thuộc sản phẩm khác",
-                f"“{raw_text}” hiện đang được ghi nhớ cho:\n"
+                "Alias có nhiều cách hiểu",
+                f"“{raw_text}” hiện cũng được ghi nhớ cho:\n"
                 f"{current.code} — {current.name}\n\n"
-                f"Chuyển alias này sang {product.code} — {product.name}?",
+                f"Ghi nhớ thêm lựa chọn {product.code} — {product.name}?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -655,6 +668,18 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             )
         return self._product_matcher
 
+    def _set_product_catalog_scope(self, invoice_id: str | None) -> None:
+        """Atomically switch every product lookup to the active invoice catalog."""
+        if hasattr(self, "catalog_action"):
+            self.catalog_action.setEnabled(bool(invoice_id))
+        if self.product_repository.invoice_id == invoice_id:
+            return
+        # Invalidate background review results before exposing a different catalog.
+        self._review_generation += 1
+        self.product_repository.set_invoice(invoice_id)
+        if self._product_matcher is not None:
+            self._product_matcher.reload_cache()
+
     def _schedule_review_refresh(self) -> None:
         """Hẹn tự khớp/đối soát; gõ liên tục chỉ chạy một lượt cuối."""
         if self._closing:
@@ -675,7 +700,13 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         level = "ok"
         if match.status == MATCH_UNKNOWN or match.product is None:
             level = "error"
-            messages.append("Chưa tìm thấy sản phẩm phù hợp trong danh mục.")
+            if match.match_type == "ALIAS_NOT_IN_CATALOG":
+                messages.append(
+                    "Đã nhận diện sản phẩm qua alias dùng chung nhưng sản phẩm "
+                    "không có trong báo giá của hồ sơ này."
+                )
+            else:
+                messages.append("Chưa tìm thấy sản phẩm phù hợp trong danh mục.")
         elif match.status != MATCH_OK:
             level = "warning"
             messages.append(
@@ -1139,6 +1170,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._cache_current_workspace()
         invoice = self.repository.create()
         self.current_invoice = invoice
+        self._set_product_catalog_scope(invoice.id)
         self._active_image_id = ""
         self._selected_image = None
         self._image_item_drafts = {}
@@ -1234,6 +1266,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 image_items,
                 image_id=self._active_image_id,
             )
+        self._set_product_catalog_scope(invoice.id)
         self._persisted_table_revision = self.editor.model.revision
         # Bảng được nạp lại: kết quả OCR đã áp trước đó không còn trong bảng.
         # Hồ sơ khác: xóa ngay kết quả kiểm tra cũ rồi hẹn giờ khớp lại.
@@ -1255,8 +1288,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.statusBar().showMessage("Không có thay đổi cần lưu", 3000)
             return True
         saved_invoices: dict[str, Invoice] = {}
+        active_catalog_id = self.current_invoice.id
         try:
             for invoice_id in targets:
+                # Drafts from several invoices can be saved together. Alias learning
+                # must resolve each product id in its owning invoice catalog.
+                self._set_product_catalog_scope(invoice_id)
                 workspace = self._invoice_workspace_drafts[invoice_id]
                 saved_invoice = self.repository.save(workspace.invoice)
                 saved_invoices[invoice_id] = saved_invoice
@@ -1300,8 +1337,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                             message=image.ocr_message,
                         )
         except Exception as error:
+            self._set_product_catalog_scope(active_catalog_id)
             QMessageBox.critical(self, "Không thể lưu", str(error))
             return False
+        self._set_product_catalog_scope(active_catalog_id)
         self._dirty_invoice_ids.difference_update(targets)
         saved_image_ids = {
             image_id
@@ -3329,6 +3368,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._selected_image = None
         self._set_image_edit_locked(False)
         self.current_invoice = None
+        self._set_product_catalog_scope(None)
         self._active_image_id = ""
         self._persisted_table_revision = -1
         self._image_item_drafts = {}

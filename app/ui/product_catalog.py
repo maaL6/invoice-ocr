@@ -117,6 +117,7 @@ class ProductCatalogDialog(QDialog):
         repository: ProductRepository,
         *,
         select_mode: bool = False,
+        catalog_name: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -129,7 +130,10 @@ class ProductCatalogDialog(QDialog):
         self._search_timer.setInterval(180)
         self._search_timer.timeout.connect(self.refresh)
 
-        self.setWindowTitle("Chọn sản phẩm" if select_mode else "Danh mục sản phẩm")
+        title = "Chọn sản phẩm" if select_mode else "Danh mục sản phẩm"
+        if catalog_name.strip():
+            title = f"{title} — {catalog_name.strip()}"
+        self.setWindowTitle(title)
         self.resize(1120, 680)
 
         self.search = QLineEdit()
@@ -239,11 +243,35 @@ class ProductCatalogDialog(QDialog):
         preview_dialog = ProductImportPreviewDialog(preview, self)
         if preview_dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        replace_catalog = False
+        if self.repository.count() > 0:
+            mode_dialog = QMessageBox(self)
+            mode_dialog.setWindowTitle("Cập nhật báo giá hồ sơ")
+            mode_dialog.setIcon(QMessageBox.Icon.Question)
+            mode_dialog.setText(
+                "Hồ sơ đã có báo giá.\n\n"
+                "Thay thế sẽ loại các sản phẩm không còn trong file mới.\n"
+                "Gộp/cập nhật sẽ giữ lại các sản phẩm cũ."
+            )
+            replace_button = mode_dialog.addButton(
+                "Thay thế", QMessageBox.ButtonRole.AcceptRole
+            )
+            mode_dialog.addButton(
+                "Gộp/cập nhật", QMessageBox.ButtonRole.ActionRole
+            )
+            cancel_button = mode_dialog.addButton(QMessageBox.StandardButton.Cancel)
+            mode_dialog.setDefaultButton(replace_button)
+            mode_dialog.exec()
+            clicked = mode_dialog.clickedButton()
+            if clicked is cancel_button or clicked is None:
+                return
+            replace_catalog = clicked is replace_button
         try:
             result = self.repository.import_rows(
                 preview.rows,
                 source_path=preview.source_path,
                 sheet_name=preview.sheet_name,
+                replace_catalog=replace_catalog,
             )
         except Exception as error:
             QMessageBox.critical(self, "Không thể nhập danh mục", str(error))
@@ -256,7 +284,8 @@ class ProductCatalogDialog(QDialog):
             f"Tạo mới: {result.created}\n"
             f"Cập nhật: {result.updated}\n"
             f"Không thay đổi: {result.unchanged}\n"
-            f"Mốc giá mới: {result.price_changes}",
+            f"Mốc giá mới: {result.price_changes}\n"
+            f"Đã loại khỏi báo giá: {result.removed}",
         )
 
     def _accept_if_selecting(self) -> None:

@@ -24,30 +24,74 @@ from app.domain.product import (
 
 
 class ProductRepository:
-    def __init__(self, database: Database) -> None:
+    """Invoice-scoped product catalog backed by a global OCR alias vocabulary.
+
+    The main application uses a strict repository and changes ``invoice_id`` when
+    the active invoice changes.  OCR Lab explicitly opts into the nullable,
+    standalone scope so it can keep its independent scratch catalog.
+    """
+
+    def __init__(
+        self,
+        database: Database,
+        invoice_id: str | None = None,
+        *,
+        allow_unscoped: bool = False,
+    ) -> None:
         self.database = database
+        self._invoice_id = invoice_id
+        self.allow_unscoped = allow_unscoped
+
+    @property
+    def invoice_id(self) -> str | None:
+        return self._invoice_id
+
+    def set_invoice(self, invoice_id: str | None) -> None:
+        self._invoice_id = invoice_id
+
+    def _scope(self, column: str = "invoice_id") -> tuple[str, tuple[object, ...]]:
+        if self._invoice_id is not None:
+            return f"{column} = ?", (self._invoice_id,)
+        if self.allow_unscoped:
+            return f"{column} IS NULL", ()
+        return "0", ()
+
+    def _require_writable_scope(self) -> None:
+        if self._invoice_id is None and not self.allow_unscoped:
+            raise ValueError("Hãy mở một hồ sơ trước khi thao tác với báo giá.")
 
     def count(self) -> int:
+        scope, params = self._scope()
         with self.database.connect() as connection:
-            return int(connection.execute("SELECT COUNT(*) FROM products WHERE active = 1").fetchone()[0])
+            return int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM products WHERE active = 1 AND {scope}",
+                    params,
+                ).fetchone()[0]
+            )
 
     def get(self, product_id: str) -> Product | None:
+        scope, scope_params = self._scope()
         with self.database.connect() as connection:
-            row = connection.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+            row = connection.execute(
+                f"SELECT * FROM products WHERE id = ? AND {scope}",
+                (product_id, *scope_params),
+            ).fetchone()
         return self._from_row(row) if row else None
 
     def list_all(self, search: str = "", *, limit: int = 1000) -> list[Product]:
         normalized = normalize_product_text(search)
+        scope, scope_params = self._scope()
         with self.database.connect() as connection:
             if normalized:
                 tokens = [token for token in normalized.split() if token]
                 conditions = " AND ".join("normalized_name LIKE ?" for _ in tokens)
-                params: list[object] = [f"%{token}%" for token in tokens]
+                params: list[object] = [*scope_params, *(f"%{token}%" for token in tokens)]
                 params.append(limit)
                 rows = connection.execute(
                     f"""
                     SELECT * FROM products
-                    WHERE active = 1 AND {conditions}
+                    WHERE active = 1 AND {scope} AND {conditions}
                     ORDER BY name COLLATE NOCASE
                     LIMIT ?
                     """,
@@ -55,8 +99,9 @@ class ProductRepository:
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    "SELECT * FROM products WHERE active = 1 ORDER BY name COLLATE NOCASE LIMIT ?",
-                    (limit,),
+                    f"SELECT * FROM products WHERE active = 1 AND {scope} "
+                    "ORDER BY name COLLATE NOCASE LIMIT ?",
+                    (*scope_params, limit),
                 ).fetchall()
         return [self._from_row(row) for row in rows]
 
@@ -66,23 +111,93 @@ class ProductRepository:
         *,
         source_path: str,
         sheet_name: str,
+        replace_catalog: bool = False,
     ) -> ProductImportResult:
+        self._require_writable_scope()
+        if not rows:
+            raise ValueError("Báo giá không có sản phẩm hợp lệ để nhập.")
         import_id = str(uuid4())
         now = utc_now()
-        created = updated = unchanged = price_changes = 0
+        created = updated = unchanged = price_changes = removed = 0
         source_name = Path(source_path).name
+        scope, scope_params = self._scope()
+        incoming_keys = {row.product_key for row in rows}
         with self.database.connect() as connection:
+            if self._invoice_id is not None:
+                exists = connection.execute(
+                    "SELECT 1 FROM invoices WHERE id = ?", (self._invoice_id,)
+                ).fetchone()
+                if exists is None:
+                    raise ValueError("Hồ sơ đang mở không còn tồn tại.")
             connection.execute(
                 """
                 INSERT INTO product_imports(
-                    id, source_path, source_name, sheet_name, imported_at, row_count
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    id, invoice_id, source_path, source_name, sheet_name,
+                    imported_at, row_count, import_mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (import_id, source_path, source_name, sheet_name, now, len(rows)),
+                (
+                    import_id,
+                    self._invoice_id,
+                    source_path,
+                    source_name,
+                    sheet_name,
+                    now,
+                    len(rows),
+                    "replace" if replace_catalog else "merge",
+                ),
             )
             for imported in rows:
+                normalized_name = normalize_product_text(imported.name)
+                connection.execute(
+                    """
+                    INSERT INTO product_concepts(
+                        product_key, canonical_name, normalized_name, unit,
+                        specification, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(product_key) DO UPDATE SET
+                        canonical_name=excluded.canonical_name,
+                        normalized_name=excluded.normalized_name,
+                        unit=excluded.unit,
+                        specification=excluded.specification,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        imported.product_key,
+                        imported.name,
+                        normalized_name,
+                        imported.unit,
+                        imported.specification,
+                        now,
+                        now,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO global_product_aliases(
+                        id, product_key, alias_text, normalized_alias, source,
+                        confidence, usage_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'canonical', 1.0, 0, ?, ?)
+                    ON CONFLICT(product_key, normalized_alias) DO UPDATE SET
+                        alias_text=CASE
+                            WHEN global_product_aliases.source = 'canonical'
+                                THEN excluded.alias_text
+                            ELSE global_product_aliases.alias_text
+                        END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        str(uuid4()),
+                        imported.product_key,
+                        imported.name,
+                        normalized_name,
+                        now,
+                        now,
+                    ),
+                )
                 existing = connection.execute(
-                    "SELECT * FROM products WHERE product_key = ?", (imported.product_key,)
+                    f"SELECT * FROM products WHERE product_key = ? AND {scope}",
+                    (imported.product_key, *scope_params),
                 ).fetchone()
                 if existing is None:
                     product_id = str(uuid4())
@@ -90,17 +205,18 @@ class ProductRepository:
                     connection.execute(
                         """
                         INSERT INTO products(
-                            id, code, name, normalized_name, product_key, category, unit,
+                            id, invoice_id, code, name, normalized_name, product_key, category, unit,
                             origin, specification, print_yield, unit_price, notes,
                             effective_date, source_import_id, source_row, active,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                         """,
                         (
                             product_id,
+                            self._invoice_id,
                             code,
                             imported.name,
-                            normalize_product_text(imported.name),
+                            normalized_name,
                             imported.product_key,
                             imported.category,
                             imported.unit,
@@ -113,20 +229,6 @@ class ProductRepository:
                             import_id,
                             imported.source_row,
                             now,
-                            now,
-                        ),
-                    )
-                    connection.execute(
-                        """
-                        INSERT OR IGNORE INTO product_aliases(
-                            id, product_id, alias_text, normalized_alias, source, confidence, created_at
-                        ) VALUES (?, ?, ?, ?, 'canonical', 1.0, ?)
-                        """,
-                        (
-                            str(uuid4()),
-                            product_id,
-                            imported.name,
-                            normalize_product_text(imported.name),
                             now,
                         ),
                     )
@@ -186,20 +288,6 @@ class ProductRepository:
                     outcome = "created"
                 connection.execute(
                     """
-                    INSERT OR IGNORE INTO product_aliases(
-                        id, product_id, alias_text, normalized_alias, source, confidence, created_at
-                    ) VALUES (?, ?, ?, ?, 'canonical', 1.0, ?)
-                    """,
-                    (
-                        str(uuid4()),
-                        product_id,
-                        imported.name,
-                        normalize_product_text(imported.name),
-                        now,
-                    ),
-                )
-                connection.execute(
-                    """
                     INSERT INTO product_import_rows(
                         id, import_id, product_id, source_row, source_name, product_key, outcome
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -233,15 +321,31 @@ class ProductRepository:
                         ),
                     )
                     price_changes += 1
+            if replace_catalog:
+                stale_rows = connection.execute(
+                    f"SELECT id FROM products WHERE {scope} AND product_key NOT IN "
+                    f"({','.join('?' for _ in incoming_keys)})",
+                    (*scope_params, *sorted(incoming_keys)),
+                ).fetchall()
+                stale_ids = [str(row["id"]) for row in stale_rows]
+                if stale_ids:
+                    connection.execute(
+                        f"DELETE FROM products WHERE id IN ({','.join('?' for _ in stale_ids)})",
+                        stale_ids,
+                    )
+                    removed = len(stale_ids)
             connection.execute(
                 """
                 UPDATE product_imports
-                SET created_count=?, updated_count=?, unchanged_count=?, price_change_count=?
+                SET created_count=?, updated_count=?, unchanged_count=?,
+                    price_change_count=?, removed_count=?
                 WHERE id=?
                 """,
-                (created, updated, unchanged, price_changes, import_id),
+                (created, updated, unchanged, price_changes, removed, import_id),
             )
-        return ProductImportResult(import_id, created, updated, unchanged, price_changes)
+        return ProductImportResult(
+            import_id, created, updated, unchanged, price_changes, removed
+        )
 
     def add_alias(
         self,
@@ -251,64 +355,67 @@ class ProductRepository:
         source: str = "ocr_confirmed",
         confidence: float = 1.0,
     ) -> None:
+        self._require_writable_scope()
         normalized = normalize_product_text(alias_text)
         if not normalized:
             return
+        scope, scope_params = self._scope()
         with self.database.connect() as connection:
-            product_exists = connection.execute(
-                "SELECT 1 FROM products WHERE id = ? AND active = 1", (product_id,)
+            product = connection.execute(
+                f"SELECT product_key FROM products "
+                f"WHERE id = ? AND active = 1 AND {scope}",
+                (product_id, *scope_params),
             ).fetchone()
-            if product_exists is None:
-                raise ValueError("Sản phẩm được chọn không còn trong danh mục.")
-            # Một cách viết OCR chỉ được học về một sản phẩm. Khi người dùng sửa
-            # lựa chọn, ánh xạ học cũ phải được thay thế. Alias canonical là tên
-            # gốc của sản phẩm nên không được xóa; matcher sẽ dùng quy cách/ngữ
-            # cảnh để xử lý trường hợp chuỗi OCR trùng một tên canonical khác.
+            if product is None:
+                raise ValueError("Sản phẩm được chọn không còn trong báo giá của hồ sơ.")
+            now = utc_now()
             connection.execute(
                 """
-                DELETE FROM product_aliases
-                WHERE normalized_alias = ? AND product_id <> ? AND source <> 'canonical'
-                """,
-                (normalized, product_id),
-            )
-            connection.execute(
-                """
-                INSERT INTO product_aliases(
-                    id, product_id, alias_text, normalized_alias, source, confidence, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(product_id, normalized_alias) DO UPDATE SET
+                INSERT INTO global_product_aliases(
+                    id, product_key, alias_text, normalized_alias, source,
+                    confidence, usage_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(product_key, normalized_alias) DO UPDATE SET
                     alias_text=excluded.alias_text,
                     source=excluded.source,
-                    confidence=excluded.confidence,
-                    created_at=excluded.created_at
+                    confidence=MAX(global_product_aliases.confidence, excluded.confidence),
+                    usage_count=global_product_aliases.usage_count + 1,
+                    updated_at=excluded.updated_at
                 """,
-                (str(uuid4()), product_id, alias_text.strip(), normalized, source, confidence, utc_now()),
+                (
+                    str(uuid4()), str(product["product_key"]), alias_text.strip(),
+                    normalized, source, confidence, now, now,
+                ),
             )
 
     def list_exportable_aliases(self) -> list[ProductAliasRecord]:
         """Chỉ xuất alias đã học/nhập; tên canonical thuộc danh mục sản phẩm."""
+        scope, scope_params = self._scope("p.invoice_id")
         with self.database.connect() as connection:
             rows = connection.execute(
-                """
-                SELECT a.alias_text, a.normalized_alias, a.product_id, a.source,
+                f"""
+                SELECT a.alias_text, a.normalized_alias, p.id AS product_id, a.source,
                     p.code AS product_code, p.name AS product_name
-                FROM product_aliases a
-                JOIN products p ON p.id = a.product_id
-                WHERE a.source <> 'canonical' AND p.active = 1
+                FROM global_product_aliases a
+                JOIN products p ON p.product_key = a.product_key
+                WHERE a.source <> 'canonical' AND p.active = 1 AND {scope}
                 ORDER BY p.code COLLATE NOCASE, a.normalized_alias
-                """
+                """,
+                scope_params,
             ).fetchall()
         return [ProductAliasRecord(**dict(row)) for row in rows]
 
     def active_products_by_code(self) -> dict[str, Product]:
         """Ánh xạ mã sản phẩm không phân biệt hoa/thường phục vụ nhập alias."""
+        scope, scope_params = self._scope()
         with self.database.connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT * FROM products
-                WHERE active = 1
+                WHERE active = 1 AND {scope}
                 ORDER BY code COLLATE NOCASE
-                """
+                """,
+                scope_params,
             ).fetchall()
         products = [self._from_row(row) for row in rows]
         return {product.code.strip().casefold(): product for product in products}
@@ -320,19 +427,21 @@ class ProductRepository:
         if not normalized_aliases:
             return {}
         placeholders = ",".join("?" for _ in normalized_aliases)
+        scope, scope_params = self._scope("p.invoice_id")
         with self.database.connect() as connection:
             rows = connection.execute(
                 f"""
-                SELECT a.alias_text, a.normalized_alias, a.product_id, a.source,
+                SELECT a.alias_text, a.normalized_alias, p.id AS product_id, a.source,
                     p.code AS product_code, p.name AS product_name
-                FROM product_aliases a
-                JOIN products p ON p.id = a.product_id
+                FROM global_product_aliases a
+                JOIN products p ON p.product_key = a.product_key
                 WHERE a.source <> 'canonical' AND p.active = 1
+                    AND {scope}
                     AND a.normalized_alias IN ({placeholders})
                 ORDER BY CASE WHEN a.source = 'ocr_confirmed' THEN 0 ELSE 1 END,
-                    a.created_at DESC
+                    a.usage_count DESC, a.updated_at DESC
                 """,
-                tuple(sorted(normalized_aliases)),
+                (*scope_params, *sorted(normalized_aliases)),
             ).fetchall()
         owners: dict[str, ProductAliasRecord] = {}
         for row in rows:
@@ -343,77 +452,63 @@ class ProductRepository:
     def import_aliases(
         self, rows: tuple[ProductAliasImportRow, ...] | list[ProductAliasImportRow]
     ) -> ProductAliasImportResult:
-        """Nhập alias trong một transaction và chuyển ánh xạ cũ khi cần."""
+        """Import aliases globally, resolving target codes in the active catalog."""
+        self._require_writable_scope()
         created = updated = unchanged = reassigned = 0
         now = utc_now()
+        scope, scope_params = self._scope()
         with self.database.connect() as connection:
             for imported in rows:
-                product_exists = connection.execute(
-                    "SELECT 1 FROM products WHERE id = ? AND active = 1",
-                    (imported.product_id,),
+                product = connection.execute(
+                    f"SELECT product_key FROM products "
+                    f"WHERE id = ? AND active = 1 AND {scope}",
+                    (imported.product_id, *scope_params),
                 ).fetchone()
-                if product_exists is None:
+                if product is None:
                     raise ValueError(
-                        f"Sản phẩm {imported.product_code} không còn trong danh mục."
+                        f"Sản phẩm {imported.product_code} không còn trong báo giá của hồ sơ."
                     )
-                existing_rows = connection.execute(
+                product_key = str(product["product_key"])
+                target = connection.execute(
                     """
-                    SELECT product_id, alias_text, source, confidence
-                    FROM product_aliases
-                    WHERE normalized_alias = ?
+                    SELECT alias_text, source, confidence
+                    FROM global_product_aliases
+                    WHERE normalized_alias = ? AND product_key = ?
                     """,
-                    (imported.normalized_alias,),
-                ).fetchall()
-                target = next(
-                    (
-                        row
-                        for row in existing_rows
-                        if str(row["product_id"]) == imported.product_id
-                    ),
-                    None,
-                )
-                other_noncanonical = [
-                    row
-                    for row in existing_rows
-                    if str(row["product_id"]) != imported.product_id
-                    and str(row["source"]) != "canonical"
-                ]
-                if other_noncanonical:
-                    connection.execute(
-                        """
-                        DELETE FROM product_aliases
-                        WHERE normalized_alias = ? AND product_id <> ?
-                            AND source <> 'canonical'
-                        """,
-                        (imported.normalized_alias, imported.product_id),
-                    )
+                    (imported.normalized_alias, product_key),
+                ).fetchone()
+                other_target = connection.execute(
+                    """
+                    SELECT 1 FROM global_product_aliases
+                    WHERE normalized_alias = ? AND product_key <> ?
+                        AND source <> 'canonical'
+                    LIMIT 1
+                    """,
+                    (imported.normalized_alias, product_key),
+                ).fetchone()
 
                 if target is not None and str(target["source"]) == "canonical":
-                    # Alias trùng chính tên chuẩn của sản phẩm: không biến bản ghi
-                    # canonical thành alias nhập, nhưng vẫn dọn ánh xạ cũ nơi khác.
-                    if other_noncanonical:
-                        reassigned += 1
-                    else:
-                        unchanged += 1
+                    unchanged += 1
                     continue
 
                 if target is None:
                     connection.execute(
                         """
-                        INSERT INTO product_aliases(
-                            id, product_id, alias_text, normalized_alias,
-                            source, confidence, created_at
-                        ) VALUES (?, ?, ?, ?, 'ocr_confirmed', 1.0, ?)
+                        INSERT INTO global_product_aliases(
+                            id, product_key, alias_text, normalized_alias, source,
+                            confidence, usage_count, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'ocr_confirmed', 1.0, 1, ?, ?)
                         """,
                         (
                             str(uuid4()),
-                            imported.product_id,
+                            product_key,
                             imported.alias_text,
                             imported.normalized_alias,
                             now,
+                            now,
                         ),
                     )
-                    if other_noncanonical:
+                    if other_target:
                         reassigned += 1
                     else:
                         created += 1
@@ -427,19 +522,20 @@ class ProductRepository:
                 if not is_unchanged:
                     connection.execute(
                         """
-                        UPDATE product_aliases
+                        UPDATE global_product_aliases
                         SET alias_text = ?, source = 'ocr_confirmed',
-                            confidence = 1.0, created_at = ?
-                        WHERE product_id = ? AND normalized_alias = ?
+                            confidence = 1.0, usage_count = usage_count + 1,
+                            updated_at = ?
+                        WHERE product_key = ? AND normalized_alias = ?
                         """,
                         (
                             imported.alias_text,
                             now,
-                            imported.product_id,
+                            product_key,
                             imported.normalized_alias,
                         ),
                     )
-                if other_noncanonical:
+                if other_target:
                     reassigned += 1
                 elif is_unchanged:
                     unchanged += 1
@@ -452,49 +548,53 @@ class ProductRepository:
         normalized = normalize_product_text(alias_text)
         if not normalized:
             return None
+        scope, scope_params = self._scope("p.invoice_id")
         with self.database.connect() as connection:
             row = connection.execute(
-                """
+                f"""
                 SELECT p.*
-                FROM product_aliases a
-                JOIN products p ON p.id = a.product_id
+                FROM global_product_aliases a
+                JOIN products p ON p.product_key = a.product_key
                 WHERE a.normalized_alias = ? AND a.source <> 'canonical'
-                    AND p.active = 1
-                ORDER BY CASE WHEN a.source = 'ocr_confirmed' THEN 0 ELSE 1 END
+                    AND p.active = 1 AND {scope}
+                ORDER BY CASE WHEN a.source = 'ocr_confirmed' THEN 0 ELSE 1 END,
+                    a.usage_count DESC, a.confidence DESC, a.updated_at DESC
                 LIMIT 1
                 """,
-                (normalized,),
+                (normalized, *scope_params),
             ).fetchone()
             if row is None:
                 row = connection.execute(
-                    """
-                    SELECT * FROM products
-                    WHERE normalized_name = ? AND active = 1
+                    f"""
+                    SELECT p.* FROM products p
+                    WHERE p.normalized_name = ? AND p.active = 1 AND {scope}
                     ORDER BY name COLLATE NOCASE
                     LIMIT 1
                     """,
-                    (normalized,),
+                    (normalized, *scope_params),
                 ).fetchone()
-        return Product(**dict(row)) if row is not None else None
+        return self._from_row(row) if row is not None else None
 
     def list_matching_catalog(self) -> list[tuple[Product, str, str, str]]:
         """Nạp một snapshot sản phẩm + alias để engine giữ cache trong RAM."""
+        scope, scope_params = self._scope("p.invoice_id")
         with self.database.connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT p.*, p.name AS alias_text,
                     p.normalized_name AS normalized_alias,
                     'canonical' AS alias_source
                 FROM products p
-                WHERE p.active = 1
+                WHERE p.active = 1 AND {scope}
                 UNION ALL
                 SELECT p.*, a.alias_text, a.normalized_alias,
                     a.source AS alias_source
                 FROM products p
-                JOIN product_aliases a ON a.product_id = p.id
-                WHERE p.active = 1 AND a.source <> 'canonical'
+                JOIN global_product_aliases a ON a.product_key = p.product_key
+                WHERE p.active = 1 AND a.source <> 'canonical' AND {scope}
                 ORDER BY name COLLATE NOCASE, unit_price, normalized_alias
-                """
+                """,
+                (*scope_params, *scope_params),
             ).fetchall()
         catalog: list[tuple[Product, str, str, str]] = []
         for row in rows:
@@ -509,20 +609,30 @@ class ProductRepository:
             )
         return catalog
 
+    def list_global_aliases(self) -> frozenset[str]:
+        """Return exact aliases known globally, including products absent locally."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT normalized_alias FROM global_product_aliases"
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows if str(row[0]))
+
     def match_ocr_name(
         self, text: str, *, limit: int = 5, minimum_score: float = 0.45
     ) -> list[ProductMatch]:
         query = normalize_product_text(text)
         if not query:
             return []
+        scope, scope_params = self._scope("p.invoice_id")
         with self.database.connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT p.*, a.alias_text, a.normalized_alias
                 FROM products p
-                JOIN product_aliases a ON a.product_id = p.id
-                WHERE p.active = 1
-                """
+                JOIN global_product_aliases a ON a.product_key = p.product_key
+                WHERE p.active = 1 AND {scope}
+                """,
+                scope_params,
             ).fetchall()
         best_by_product: dict[str, ProductMatch] = {}
         for row in rows:
@@ -543,14 +653,16 @@ class ProductRepository:
         query = normalize_product_text(text)
         if len(query) < 2:
             return []
+        scope, scope_params = self._scope("p.invoice_id")
         with self.database.connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT p.*, a.normalized_alias
                 FROM products p
-                JOIN product_aliases a ON a.product_id = p.id
-                WHERE p.active = 1
-                """
+                JOIN global_product_aliases a ON a.product_key = p.product_key
+                WHERE p.active = 1 AND {scope}
+                """,
+                scope_params,
             ).fetchall()
         query_tokens = query.split()
         best: dict[str, tuple[float, Product]] = {}
@@ -626,11 +738,15 @@ class ProductRepository:
         )[:limit]
 
     def price_history_count(self, product_id: str) -> int:
+        scope, scope_params = self._scope("p.invoice_id")
         with self.database.connect() as connection:
             return int(
                 connection.execute(
-                    "SELECT COUNT(*) FROM product_price_history WHERE product_id = ?",
-                    (product_id,),
+                    f"""SELECT COUNT(*)
+                    FROM product_price_history h
+                    JOIN products p ON p.id = h.product_id
+                    WHERE h.product_id = ? AND {scope}""",
+                    (product_id, *scope_params),
                 ).fetchone()[0]
             )
 

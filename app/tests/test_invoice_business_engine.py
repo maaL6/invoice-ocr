@@ -25,7 +25,7 @@ class InvoiceBusinessEngineTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         database = Database(Path(self.temporary.name) / "audit.sqlite3")
         database.initialize()
-        self.repository = ProductRepository(database)
+        self.repository = ProductRepository(database, allow_unscoped=True)
         self.repository.import_rows(
             [
                 ProductImportRow(
