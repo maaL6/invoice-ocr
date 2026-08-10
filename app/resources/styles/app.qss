@@ -179,12 +179,13 @@ QPushButton#renameInvoiceButton {
 
 QListWidget#imageList {
     padding: 2px;
+    background: #ffffff;
 }
 
 QListWidget#imageList::item {
     padding: 4px;
-    margin: 0px;
-    border-radius: 5px;
+    margin: 1px 0px;
+    background: transparent;
 }
 
 QLineEdit, QComboBox, QDateEdit, QPlainTextEdit {

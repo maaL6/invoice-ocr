@@ -1287,6 +1287,28 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertEqual("95000", item.unit_price)
         self.assertEqual(refill.id, item.product_id)
 
+    def test_sidebar_image_background_color_reflects_confirmation_status(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        self.app.processEvents()
+        self.assertEqual(1, self.window.image_list.count())
+        list_item = self.window.image_list.item(0)
+
+        # Unconfirmed image -> yellow background (#fff1cc)
+        self.assertEqual("#fff1cc", list_item.background().color().name())
+
+        # Confirm active image -> green background (#d9f4e3)
+        self.window.editor.apply_ocr_rows([{"description": "Vật tư 1", "amount": 10000}])
+        self.window._confirm_active_image()
+        self.app.processEvents()
+        self.assertEqual("#d9f4e3", list_item.background().color().name())
+
+        # Modify row data -> invalidates confirmation -> reverts to yellow background (#fff1cc)
+        self.window._invalidate_active_confirmation()
+        self.app.processEvents()
+        self.assertEqual("#fff1cc", list_item.background().color().name())
+
 
 if __name__ == "__main__":
     unittest.main()

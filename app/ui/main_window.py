@@ -3,12 +3,27 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QDate, QSize, QTimer, Qt
-from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap
+from PySide6.QtCore import QDate, QModelIndex, QRectF, QSize, QTimer, Qt
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QCloseEvent,
+    QDragEnterEvent,
+    QDropEvent,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -28,6 +43,8 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -203,6 +220,76 @@ def _mean_ocr_confidence(rows: tuple[OcrTableRow, ...]) -> float | None:
     return sum(values) / len(values)
 
 
+class SidebarImageItemDelegate(QStyledItemDelegate):
+    """Delegate vẽ nền màu vàng (chưa xác nhận) hoặc xanh (đã xác nhận) cho các mục ảnh ở thanh bên."""
+
+    def __init__(
+        self,
+        is_confirmed_func: Callable[[InvoiceImage], bool],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.is_confirmed_func = is_confirmed_func
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        image = index.data(Qt.ItemDataRole.UserRole)
+        is_confirmed = (
+            self.is_confirmed_func(image)
+            if isinstance(image, InvoiceImage)
+            else False
+        )
+
+        bg_color = QColor("#d9f4e3") if is_confirmed else QColor("#fff1cc")
+        border_color = QColor("#a2e2b8") if is_confirmed else QColor("#f3d382")
+
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        if is_selected:
+            border_pen = QPen(QColor("#1976b9"), 2)
+        elif is_hovered:
+            border_pen = QPen(QColor("#1976b9"), 1)
+        else:
+            border_pen = QPen(border_color, 1)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(option.rect).adjusted(1.5, 1.5, -1.5, -1.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 6, 6)
+
+        painter.fillPath(path, QBrush(bg_color))
+        painter.setPen(border_pen)
+        painter.drawPath(path)
+        painter.restore()
+
+        clean_option = QStyleOptionViewItem(option)
+        clean_option.state &= ~QStyle.StateFlag.State_Selected
+        clean_option.state &= ~QStyle.StateFlag.State_HasFocus
+
+        dark_text = QColor("#17202a")
+        clean_option.palette.setColor(
+            QPalette.ColorGroup.Normal, QPalette.ColorRole.Text, dark_text
+        )
+        clean_option.palette.setColor(
+            QPalette.ColorGroup.Active, QPalette.ColorRole.Text, dark_text
+        )
+        clean_option.palette.setColor(
+            QPalette.ColorGroup.Normal, QPalette.ColorRole.HighlightedText, dark_text
+        )
+        clean_option.palette.setColor(
+            QPalette.ColorGroup.Active, QPalette.ColorRole.HighlightedText, dark_text
+        )
+
+        super().paint(painter, clean_option, index)
+
+
 class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow):
     def __init__(
         self,
@@ -299,6 +386,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         self.image_list = QListWidget()
         self.image_list.setObjectName("imageList")
+        self.image_list.setItemDelegate(
+            SidebarImageItemDelegate(self._is_image_confirmed, self.image_list)
+        )
         self.image_list.setIconSize(QSize(60, 52))
         self.image_list.setSpacing(1)
         self.image_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -672,6 +762,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self._unconfirmed_ocr_images.add(image.id)
                 self._refresh_image_entry(replace(image, ocr_status="review"))
                 self._update_current_invoice_combo_label()
+            else:
+                self._refresh_status_indicators()
 
     def _confirm_active_image(self) -> None:
         if self.current_invoice is None or not self._active_image_id:
@@ -1044,6 +1136,19 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         lines.append(f"{order:02d} • {status}")
         return "\n".join(lines)
 
+    def _is_image_confirmed(self, image: InvoiceImage) -> bool:
+        if image.id in self._confirmed_ocr_images:
+            return True
+        if image.id in self._unconfirmed_ocr_images:
+            return False
+        return image.ocr_status == "confirmed"
+
+    def _apply_image_item_style(
+        self, item: QListWidgetItem, image: InvoiceImage
+    ) -> None:
+        confirmed = self._is_image_confirmed(image)
+        item.setBackground(QBrush(QColor("#d9f4e3" if confirmed else "#fff1cc")))
+
     def _sync_image_counts(self) -> None:
         total = self.image_list.count()
         self.image_title.setText(f"Ảnh đính kèm ({total})")
@@ -1086,6 +1191,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             status = OCR_STATUS_LABELS.get(image.ocr_status, image.ocr_status)
             item = QListWidgetItem(icon, self._image_list_text(image, order))
             item.setData(Qt.ItemDataRole.UserRole, image)
+            self._apply_image_item_style(item, image)
             details = [str(path), f"Trạng thái OCR: {status}"]
             if image.ocr_confidence is not None:
                 details.append(f"Độ tin cậy: {image.ocr_confidence:.0%}")
@@ -1537,12 +1643,15 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.confirmation_status_indicator.setStyleSheet("color: #8a8f98;")
             return
 
+        for row in range(self.image_list.count()):
+            item = self.image_list.item(row)
+            if item is not None:
+                data = item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(data, InvoiceImage):
+                    self._apply_image_item_style(item, data)
+
         confirmed = sum(
-            image.id in self._confirmed_ocr_images
-            or (
-                image.id not in self._unconfirmed_ocr_images
-                and image.ocr_status == "confirmed"
-            )
+            self._is_image_confirmed(image)
             for image in image_values
         )
         remaining = total - confirmed
