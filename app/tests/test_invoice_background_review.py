@@ -139,7 +139,7 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertIn("Tất cả dòng hợp lệ", self.window.editor.review_status.text())
         self.assertEqual(selected, self.window.editor.table.currentIndex())
 
-    def test_manual_catalog_price_override_is_red_and_recalculates_amount(self) -> None:
+    def test_manual_catalog_price_override_is_not_red_and_recalculates_amount(self) -> None:
         self._set_row(0, "Giấy A4", "2", "70000")
         self._run_review_sync()
         model = self.window.editor.model
@@ -154,8 +154,14 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertEqual(1, item.price_overridden)
         brush, tooltip = self._feedback(0)
         self.assertIsNotNone(brush)
-        self.assertEqual("#fde2e2", brush.color().name())
+        self.assertEqual("#fff1cc", brush.color().name())
         self.assertIn("khác giá niêm yết", tooltip)
+
+        self.assertTrue(model.confirm_row(0))
+        brush, tooltip = self._feedback(0)
+        self.assertIsNone(brush)
+        self.assertEqual("", tooltip)
+        self.assertEqual(1, self.window.editor.invoice_items()[0].price_overridden)
 
     def test_catalog_price_difference_without_manual_edit_stays_yellow(self) -> None:
         product = self._product("Giấy A4")

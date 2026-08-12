@@ -1441,9 +1441,21 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self._active_image_id = workspace.active_image_id or active_image_id
             self._image_item_drafts = workspace.image_drafts
             self.invoice_info.set_invoice(invoice)
+            persisted_confirmation = (
+                any(
+                    image.id == self._active_image_id and image.ocr_status == "confirmed"
+                    for image in images
+                )
+                and self._active_image_id not in self._unconfirmed_ocr_images
+            )
             draft = self._image_item_drafts.get(self._active_image_id)
             if draft is not None:
-                self.editor.restore_draft(invoice.id, self._active_image_id, draft)
+                self.editor.restore_draft(
+                    invoice.id,
+                    self._active_image_id,
+                    draft,
+                    confirmed=persisted_confirmation,
+                )
             else:
                 self.editor.set_invoice_items(
                     invoice.id,
@@ -1451,6 +1463,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                         invoice.id, image_id=self._active_image_id
                     ),
                     image_id=self._active_image_id,
+                    confirmed=persisted_confirmation,
                 )
         else:
             self.current_invoice = invoice
@@ -1461,6 +1474,11 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 invoice.id,
                 image_items,
                 image_id=self._active_image_id,
+                confirmed=bool(
+                    first_image
+                    and first_image.ocr_status == "confirmed"
+                    and first_image.id not in self._unconfirmed_ocr_images
+                ),
             )
         self._set_product_catalog_scope(invoice.id)
         self._persisted_table_revision = self.editor.model.revision
@@ -1800,6 +1818,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self._review_matches = []
             self._active_image_id = image.id
             draft = self._image_item_drafts.get(image.id)
+            persisted_confirmation = (
+                image.ocr_status == "confirmed"
+                and image.id not in self._unconfirmed_ocr_images
+            )
             if draft is None:
                 items = self.repository.list_items(
                     self.current_invoice.id, image_id=image.id
@@ -1808,11 +1830,15 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                     self.current_invoice.id,
                     items,
                     image_id=image.id,
+                    confirmed=persisted_confirmation,
                 )
                 self._schedule_review_refresh()
             else:
                 self.editor.restore_draft(
-                    self.current_invoice.id, image.id, draft
+                    self.current_invoice.id,
+                    image.id,
+                    draft,
+                    confirmed=persisted_confirmation,
                 )
                 schedule_review = draft.review_status == "Đang tự kiểm tra…"
             self._persisted_table_revision = self.editor.model.revision
@@ -2534,6 +2560,10 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self.current_invoice.id, image_id=self._selected_image.id
             ),
             image_id=self._selected_image.id,
+            confirmed=(
+                self._selected_image.ocr_status == "confirmed"
+                and self._selected_image.id not in self._unconfirmed_ocr_images
+            ),
         )
         self._persisted_table_revision = self.editor.model.revision
 

@@ -581,16 +581,37 @@ class InvoiceTableModel(QAbstractTableModel):
     def confirm_row(self, row: int) -> bool:
         if not 0 <= row < len(self._items) or not self._items[row].has_content():
             return False
-        item_id = self._items[row].id
+        item = self._items[row]
+        item_id = item.id
+        had_feedback = self._combined_feedback(item_id) is not None
+        self._row_feedback.pop(item_id, None)
+        self._match_review_feedback.pop(item_id, None)
+        if had_feedback:
+            self.dataChanged.emit(
+                self.index(row, 0),
+                self.index(row, len(INVOICE_COLUMNS) - 1),
+                [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+            )
         if item_id not in self._confirmed_item_ids:
             self._confirmed_item_ids.add(item_id)
             self.confirmation_changed.emit()
         return True
 
     def confirm_all_rows(self) -> bool:
-        content_ids = {item.id for item in self._items if item.has_content()}
+        content_items = [item for item in self._items if item.has_content()]
+        content_ids = {item.id for item in content_items}
         if not content_ids:
             return False
+        had_feedback = any(self._combined_feedback(item.id) is not None for item in content_items)
+        for item in content_items:
+            self._row_feedback.pop(item.id, None)
+            self._match_review_feedback.pop(item.id, None)
+        if had_feedback:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._items) - 1, len(INVOICE_COLUMNS) - 1),
+                [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+            )
         changed = not content_ids <= self._confirmed_item_ids
         self._confirmed_item_ids.update(content_ids)
         if changed:
@@ -686,23 +707,10 @@ class InvoiceTableModel(QAbstractTableModel):
         )
 
     def _combined_feedback(self, item_id: str) -> RowFeedback | None:
-        item = next((candidate for candidate in self._items if candidate.id == item_id), None)
-        price_override_feedback = (
-            RowFeedback(
-                level="error",
-                tooltip=(
-                    "Đơn giá đã được người dùng sửa thủ công; thành tiền được "
-                    "tính theo đơn giá đã sửa và sẽ được giữ khi xuất Excel."
-                ),
-            )
-            if item is not None and bool(item.price_overridden)
-            else None
-        )
         match_feedback = self._match_review_feedback.get(item_id)
         feedback_items = [
             feedback
             for feedback in (
-                price_override_feedback,
                 match_feedback,
                 self._row_feedback.get(item_id),
             )
@@ -713,13 +721,9 @@ class InvoiceTableModel(QAbstractTableModel):
         # Một dòng vừa được tự sửa ở mức 50–80 luôn giữ nền vàng "nên xem lại"
         # như cam kết giao diện; lỗi đối soát đi kèm vẫn nằm đầy đủ trong tooltip.
         level = (
-            price_override_feedback.level
-            if price_override_feedback is not None
-            else (
-                match_feedback.level
-                if match_feedback is not None
-                else feedback_items[0].level
-            )
+            match_feedback.level
+            if match_feedback is not None
+            else feedback_items[0].level
         )
         messages = list(
             dict.fromkeys(
@@ -1696,10 +1700,17 @@ class InvoiceTableEditor(QFrame):
         self._update_unconfirmed_count()
 
     def set_invoice_items(
-        self, invoice_id: str | None, items: list[InvoiceItem], image_id: str = ""
+        self,
+        invoice_id: str | None,
+        items: list[InvoiceItem],
+        image_id: str = "",
+        *,
+        confirmed: bool = False,
     ) -> None:
         self.setEnabled(invoice_id is not None)
         self.model.load_items(invoice_id or "", items, image_id=image_id)
+        if confirmed:
+            self.model.confirm_all_rows()
         self._update_unconfirmed_count()
 
     def invoice_items(self) -> list[InvoiceItem]:
@@ -1709,10 +1720,17 @@ class InvoiceTableEditor(QFrame):
         return self.model.create_draft(self.review_status.text())
 
     def restore_draft(
-        self, invoice_id: str, image_id: str, draft: InvoiceTableDraft
+        self,
+        invoice_id: str,
+        image_id: str,
+        draft: InvoiceTableDraft,
+        *,
+        confirmed: bool = False,
     ) -> None:
         self.setEnabled(True)
         self.model.restore_draft(invoice_id, image_id, draft)
+        if confirmed:
+            self.model.confirm_all_rows()
         self.review_status.setText(draft.review_status)
         self._update_unconfirmed_count()
 

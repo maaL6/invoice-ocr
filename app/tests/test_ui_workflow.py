@@ -25,6 +25,7 @@ from app.ui.product_catalog import ProductCatalogDialog  # noqa: E402
 from app.ui.invoice_table import (  # noqa: E402
     ProductSuggestionDelegate,
     ProductSuggestionEditor,
+    RowFeedback,
     TableCellEditor,
 )
 
@@ -121,6 +122,63 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.assertTrue(model.confirm_row(0))
         self.assertEqual("Đã xác nhận", editor.unconfirmed_count.text())
         self.assertTrue(editor.unconfirmed_count.property("confirmed"))
+
+    def test_confirming_unknown_row_clears_catalog_feedback(self) -> None:
+        self.window._create_invoice()
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Sản phẩm ngoài danh mục")
+        item = model.item_at(0)
+        self.assertIsNotNone(item)
+        assert item is not None
+        model.set_row_feedback({item.id: RowFeedback("error", "Chưa có trong danh mục")})
+        self.assertIsNotNone(model._combined_feedback(item.id))
+
+        self.assertTrue(model.confirm_row(0))
+        self.assertIsNone(model._combined_feedback(item.id))
+
+    def test_saved_image_confirmation_restores_confirmed_unknown_rows(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        image = self.window._selected_image
+        self.assertIsNotNone(image)
+        assert image is not None
+        self.window.repository.update_image_ocr_status(image.id, "review")
+
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Sản phẩm ngoài danh mục")
+        self.window._confirm_active_image()
+        self.assertTrue(self.window._save_current())
+        stored = self.window.repository.get_image(image.id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertEqual("confirmed", stored.ocr_status)
+
+        reloaded = MainWindow(
+            self.window.repository,
+            self.window.image_service,
+            data_dir=Path(self.temp_dir.name),
+        )
+        try:
+            invoice_id = self.window.current_invoice.id
+            self.assertTrue(reloaded._load_invoice(invoice_id))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and reloaded._background_tasks:
+                self.app.processEvents()
+                time.sleep(0.01)
+
+            self.assertEqual("Đã xác nhận", reloaded.editor.unconfirmed_count.text())
+            self.assertTrue(reloaded._is_image_confirmed(stored))
+            item = reloaded.editor.model.item_at(0)
+            self.assertIsNotNone(item)
+            assert item is not None
+            self.assertIsNone(reloaded.editor.model._combined_feedback(item.id))
+        finally:
+            reloaded.dirty = False
+            reloaded.close()
+            reloaded.deleteLater()
 
     def test_sidebar_uses_profile_dropdown_and_delete_dialog_has_no_open_buttons(self) -> None:
         first = self.window.repository.create()

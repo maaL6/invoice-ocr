@@ -657,6 +657,44 @@ class ProfileOcrFlowTest(unittest.TestCase):
             self.window.editor.model.item_at(0).ocr_source_text,  # type: ignore[union-attr]
         )
 
+    def test_confirmed_product_outside_catalog_does_not_learn_alias(self) -> None:
+        self._prepare_invoice_with_image()
+        self.window._ocr_config = self._config()
+        _FakeOcrApiClient.result = OcrRunResult(
+            canonical=OcrTableResult(
+                status="success",
+                rows=(
+                    OcrTableRow(
+                        1,
+                        description="Vật tư OCR ngoài danh mục",
+                        unit="Cái",
+                        actual_quantity="1",
+                        unit_price="10000",
+                        amount="10000",
+                    ),
+                ),
+            ),
+            exchange=ApiExchange(200, 20, "application/json", "{}", {}),
+        )
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+        model.setData(description, "Vật tư tự do đã kiểm tra")
+        item = model.item_at(0)
+        self.assertIsNotNone(item)
+        assert item is not None
+        self.assertIsNone(item.product_id)
+
+        self.window._confirm_active_image()
+        self.assertTrue(self.window._save_current())
+        self.assertIsNone(
+            self.window.product_repository.product_for_exact_alias(
+                "Vật tư OCR ngoài danh mục"
+            )
+        )
+
     def test_declining_replacement_keeps_manual_table_rows(self) -> None:
         image = self._prepare_invoice_with_image()
         self.window._ocr_config = self._config()
