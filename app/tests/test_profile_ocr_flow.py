@@ -636,17 +636,16 @@ class ProfileOcrFlowTest(unittest.TestCase):
         ):
             self.assertTrue(self.window.editor.model.apply_product(0, target))
 
-        # Chọn sản phẩm chỉ tạo ứng viên alias; xác nhận và Lưu mới được học.
+        # Chọn sản phẩm chỉ tạo ứng viên alias; xác nhận ảnh mới được học.
         learned = self.window.product_repository.product_for_exact_alias("Giấy A4")
         self.assertIsNotNone(learned)
         self.assertNotEqual(target.id, learned.id)  # type: ignore[union-attr]
-        self.window._confirm_active_image()
         with patch.object(
             QMessageBox,
             "question",
             return_value=QMessageBox.StandardButton.Yes,
         ):
-            self.assertTrue(self.window._save_current())
+            self.window._confirm_active_image()
         learned = self.window.product_repository.product_for_exact_alias("Giấy A4")
         self.assertIsNotNone(learned)
         self.assertEqual(target.id, learned.id)  # type: ignore[union-attr]
@@ -845,7 +844,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.window._confirm_active_image()
         stored = self.repository.get_image(image.id)
         assert stored is not None
-        self.assertEqual("review", stored.ocr_status)
+        self.assertEqual("confirmed", stored.ocr_status)
         self.assertTrue(self.window._save_current())
         stored = self.repository.get_image(image.id)
         assert stored is not None
@@ -858,7 +857,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
         model.setData(description, "Dữ liệu đã sửa lại")
         stored = self.repository.get_image(image.id)
         assert stored is not None
-        self.assertEqual("confirmed", stored.ocr_status)
+        self.assertEqual("review", stored.ocr_status)
 
         self.assertTrue(self.window._save_current())
         stored = self.repository.get_image(image.id)

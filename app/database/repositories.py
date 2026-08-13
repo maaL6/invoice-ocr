@@ -598,65 +598,121 @@ class InvoiceRepository:
 
     def replace_items(self, invoice_id: str, items: list[InvoiceItem], image_id: str = "") -> list[InvoiceItem]:
         """Lưu ảnh chụp hiện tại của bảng trong một transaction."""
-        saved_items: list[InvoiceItem] = []
         with self.database.connect() as connection:
-            if image_id:
-                connection.execute(
-                    "DELETE FROM invoice_items WHERE invoice_id = ? AND image_id = ?",
-                    (invoice_id, image_id),
-                )
-            else:
-                connection.execute("DELETE FROM invoice_items WHERE invoice_id = ?", (invoice_id,))
-            for line_number, item in enumerate(items, start=1):
-                if not item.has_content():
-                    continue
-                saved = InvoiceItem(
-                    id=item.id or str(uuid4()),
-                    invoice_id=invoice_id,
-                    image_id=item.image_id,
-                    line_number=line_number,
-                    description=item.description,
-                    product_code=item.product_code,
-                    unit=item.unit,
-                    requested_quantity=item.requested_quantity,
-                    actual_quantity=item.actual_quantity,
-                    unit_price=item.unit_price,
-                    amount=item.amount,
-                    notes=item.notes,
-                    product_id=item.product_id,
-                    ocr_source_text=item.ocr_source_text,
-                    price_overridden=int(bool(item.price_overridden)),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO invoice_items(
-                        id, invoice_id, image_id, line_number, description, product_code, unit,
-                        requested_quantity, actual_quantity, unit_price, amount, notes,
-                        product_id, ocr_source_text, price_overridden
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        saved.id,
-                        saved.invoice_id,
-                        saved.image_id,
-                        saved.line_number,
-                        saved.description,
-                        saved.product_code,
-                        saved.unit,
-                        saved.requested_quantity,
-                        saved.actual_quantity,
-                        saved.unit_price,
-                        saved.amount,
-                        saved.notes,
-                        saved.product_id,
-                        saved.ocr_source_text,
-                        saved.price_overridden,
-                    ),
-                )
-                saved_items.append(saved)
+            saved_items = self._replace_items_in_connection(
+                connection, invoice_id, items, image_id=image_id
+            )
             connection.execute(
                 "UPDATE invoices SET updated_at = ? WHERE id = ?", (utc_now(), invoice_id)
             )
+        return saved_items
+
+    def confirm_image_items(
+        self,
+        invoice_id: str,
+        image_id: str,
+        items: list[InvoiceItem],
+        *,
+        confidence: float | None = None,
+        message: str = "",
+    ) -> tuple[list[InvoiceItem], InvoiceImage]:
+        """Lưu bảng và xác nhận ảnh nguyên tử trong cùng transaction SQLite."""
+        with self.database.connect() as connection:
+            image_row = connection.execute(
+                "SELECT id FROM invoice_images WHERE id = ? AND invoice_id = ?",
+                (image_id, invoice_id),
+            ).fetchone()
+            if image_row is None:
+                raise ValueError("Ảnh không còn thuộc hồ sơ hiện tại.")
+            saved_items = self._replace_items_in_connection(
+                connection, invoice_id, items, image_id=image_id
+            )
+            if not saved_items:
+                raise ValueError("Bảng chưa có dữ liệu để xác nhận.")
+            connection.execute(
+                """
+                UPDATE invoice_images
+                SET ocr_status = 'confirmed', ocr_confidence = ?, ocr_message = ?
+                WHERE id = ? AND invoice_id = ?
+                """,
+                (confidence, message, image_id, invoice_id),
+            )
+            connection.execute(
+                "UPDATE invoices SET updated_at = ? WHERE id = ?",
+                (utc_now(), invoice_id),
+            )
+            confirmed_row = connection.execute(
+                "SELECT * FROM invoice_images WHERE id = ?", (image_id,)
+            ).fetchone()
+        if confirmed_row is None:
+            raise RuntimeError("Không thể đọc lại ảnh vừa xác nhận.")
+        return saved_items, self._image_from_row(confirmed_row)
+
+    @staticmethod
+    def _replace_items_in_connection(
+        connection: sqlite3.Connection,
+        invoice_id: str,
+        items: list[InvoiceItem],
+        *,
+        image_id: str = "",
+    ) -> list[InvoiceItem]:
+        saved_items: list[InvoiceItem] = []
+        if image_id:
+            connection.execute(
+                "DELETE FROM invoice_items WHERE invoice_id = ? AND image_id = ?",
+                (invoice_id, image_id),
+            )
+        else:
+            connection.execute(
+                "DELETE FROM invoice_items WHERE invoice_id = ?", (invoice_id,)
+            )
+        for line_number, item in enumerate(items, start=1):
+            if not item.has_content():
+                continue
+            saved = InvoiceItem(
+                id=item.id or str(uuid4()),
+                invoice_id=invoice_id,
+                image_id=image_id or item.image_id,
+                line_number=line_number,
+                description=item.description,
+                product_code=item.product_code,
+                unit=item.unit,
+                requested_quantity=item.requested_quantity,
+                actual_quantity=item.actual_quantity,
+                unit_price=item.unit_price,
+                amount=item.amount,
+                notes=item.notes,
+                product_id=item.product_id,
+                ocr_source_text=item.ocr_source_text,
+                price_overridden=int(bool(item.price_overridden)),
+            )
+            connection.execute(
+                """
+                INSERT INTO invoice_items(
+                    id, invoice_id, image_id, line_number, description, product_code, unit,
+                    requested_quantity, actual_quantity, unit_price, amount, notes,
+                    product_id, ocr_source_text, price_overridden
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    saved.id,
+                    saved.invoice_id,
+                    saved.image_id,
+                    saved.line_number,
+                    saved.description,
+                    saved.product_code,
+                    saved.unit,
+                    saved.requested_quantity,
+                    saved.actual_quantity,
+                    saved.unit_price,
+                    saved.amount,
+                    saved.notes,
+                    saved.product_id,
+                    saved.ocr_source_text,
+                    saved.price_overridden,
+                ),
+            )
+            saved_items.append(saved)
         return saved_items
 
     def _next_image_order(self, invoice_id: str) -> int:

@@ -150,7 +150,6 @@ class MainWindowWorkflowTest(unittest.TestCase):
         description = model.index(0, model.column_for_key("description"))
         model.setData(description, "Sản phẩm ngoài danh mục")
         self.window._confirm_active_image()
-        self.assertTrue(self.window._save_current())
         stored = self.window.repository.get_image(image.id)
         self.assertIsNotNone(stored)
         assert stored is not None
@@ -1366,6 +1365,48 @@ class MainWindowWorkflowTest(unittest.TestCase):
         self.window._invalidate_active_confirmation()
         self.app.processEvents()
         self.assertEqual("#fff1cc", list_item.background().color().name())
+
+    def test_reconfirm_cancels_pending_review_and_keeps_image_confirmed(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        image = self.window._selected_image
+        self.assertIsNotNone(image)
+        assert image is not None
+        self.window.repository.update_image_ocr_status(image.id, "review")
+
+        self.window.editor.apply_ocr_rows([{"description": "Vật tư 1"}])
+        self.window._confirm_active_image()
+        stored = self.window.repository.get_image(image.id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertTrue(self.window._is_image_confirmed(stored))
+
+        model = self.window.editor.model
+        model.setData(
+            model.index(0, model.column_for_key("actual_quantity")), "2"
+        )
+        stored = self.window.repository.get_image(image.id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertFalse(self.window._is_image_confirmed(stored))
+        self.assertTrue(self.window._review_timer.isActive())
+        self.window._confirm_active_image()
+
+        self.assertFalse(self.window._review_timer.isActive())
+        stored = self.window.repository.get_image(image.id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertTrue(self.window._is_image_confirmed(stored))
+        self.assertTrue(self.window.editor.model.all_content_rows_confirmed())
+        self.assertEqual(
+            "#d9f4e3",
+            self.window.image_list.currentItem().background().color().name(),
+        )
+        self.assertTrue(self.window._save_current())
+        self.assertEqual(
+            "confirmed", self.window.repository.get_image(image.id).ocr_status
+        )
 
 
 if __name__ == "__main__":

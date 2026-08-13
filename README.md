@@ -134,8 +134,9 @@ sản phẩm → tự điền kết quả từ 50 điểm trở lên → đối 
 đến dưới 90 vẫn được điền nhưng giữ nền vàng và tooltip yêu cầu kiểm tra lại; từ
 90 trở lên được xem là khớp chắc chắn. Toàn bộ bước khớp và đối soát chạy nền,
 không có màn hình hay tab trung gian. Khi người dùng sửa tên/mã/đơn vị của một
-dòng OCR và sản phẩm được xác định lại, mô tả OCR nguyên bản chỉ được học thành
-alias sau khi ảnh đã được xác nhận rồi người dùng bấm **Lưu**.
+dòng OCR, hệ thống giữ nguyên nội dung và không fuzzy-match lại; chỉ tên trùng
+chính xác danh mục hoặc sản phẩm do người dùng chọn từ gợi ý mới được gắn ID.
+Mô tả OCR nguyên bản được học thành alias ngay khi ảnh xác nhận thành công.
 
 ## Chức năng đã có
 
@@ -157,10 +158,11 @@ alias sau khi ảnh đã được xác nhận rồi người dùng bấm **Lưu*
   còn lỗi hoặc dữ liệu thiếu được đánh dấu ngay trên dòng tương ứng.
 - Có thể chuyển hồ sơ mà không mất dữ liệu đang nhập; nút **Lưu** ghi toàn bộ hồ sơ
   có thay đổi đang được giữ trong bộ nhớ.
-- Kết quả OCR chưa xác nhận vẫn được lưu nhưng không học alias. Enter giữ nguyên luồng
-  xác nhận dòng hiện tại; nút **XÁC NHẬN** dưới **Tra sản phẩm…** xác nhận nhanh ảnh hiện tại.
-- Chỉ ảnh đã xác nhận mới cập nhật alias khi bấm **Lưu**; chỉnh số lượng hoặc đơn giá
-  không làm học alias.
+- Kết quả OCR chưa xác nhận vẫn được lưu nhưng không học alias. Enter xác nhận dòng
+  hiện tại; khi toàn bộ dòng đã xác nhận, hoặc khi bấm **XÁC NHẬN**, dữ liệu ảnh và
+  trạng thái `confirmed` được lưu ngay trong cùng một transaction SQLite.
+- Sửa ảnh đã xác nhận cập nhật ngay trạng thái về `review`. Alias chỉ được học khi
+  ảnh xác nhận thành công; chỉnh số lượng hoặc đơn giá không làm học alias.
 - Nhập thông tin chung của hóa đơn trong khối có thể thu gọn phía trên bảng.
 - Ẩn/hiện thanh bên bằng nút trên giao diện hoặc `Ctrl+B` để tăng không gian nhập liệu.
 - Bảng nhập trực tiếp theo mẫu: tên/quy cách, mã số, đơn vị tính, số lượng yêu cầu,

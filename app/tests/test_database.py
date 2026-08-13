@@ -186,6 +186,80 @@ class InvoiceRepositoryTest(unittest.TestCase):
         items = self.repository.list_items(invoice.id, image_id=image.id)
         self.assertEqual(["legacy-item"], [item.id for item in items])
 
+    def test_confirm_image_items_persists_rows_and_status_together(self) -> None:
+        invoice = self.repository.create()
+        image = self.repository.add_image(invoice.id, "hoa-don.png", "images/hoa-don.png")
+        self.repository.update_image_ocr_status(image.id, "review", confidence=0.82)
+        item = InvoiceItem(
+            id="confirmed-row",
+            invoice_id=invoice.id,
+            image_id=image.id,
+            line_number=1,
+            description="Giấy A4",
+        )
+
+        saved, confirmed = self.repository.confirm_image_items(
+            invoice.id,
+            image.id,
+            [item],
+            confidence=0.82,
+            message="Đã kiểm tra",
+        )
+
+        self.assertEqual(["confirmed-row"], [value.id for value in saved])
+        self.assertEqual("confirmed", confirmed.ocr_status)
+        self.assertEqual(
+            ["Giấy A4"],
+            [
+                value.description
+                for value in self.repository.list_items(
+                    invoice.id, image_id=image.id
+                )
+            ],
+        )
+
+    def test_confirm_image_items_rolls_back_rows_and_status_on_failure(self) -> None:
+        invoice = self.repository.create()
+        image = self.repository.add_image(invoice.id, "hoa-don.png", "images/hoa-don.png")
+        self.repository.update_image_ocr_status(image.id, "review")
+        old_item = InvoiceItem(
+            id="old-row",
+            invoice_id=invoice.id,
+            image_id=image.id,
+            line_number=1,
+            description="Dữ liệu cũ",
+        )
+        self.repository.replace_items(invoice.id, [old_item], image_id=image.id)
+        duplicate_rows = [
+            InvoiceItem(
+                id="duplicate-row",
+                invoice_id=invoice.id,
+                image_id=image.id,
+                line_number=index,
+                description=f"Dòng {index}",
+            )
+            for index in (1, 2)
+        ]
+
+        with self.assertRaises(Exception):
+            self.repository.confirm_image_items(
+                invoice.id, image.id, duplicate_rows
+            )
+
+        stored = self.repository.get_image(image.id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
+        self.assertEqual(
+            ["old-row"],
+            [
+                value.id
+                for value in self.repository.list_items(
+                    invoice.id, image_id=image.id
+                )
+            ],
+        )
+
     def test_image_ocr_status_is_persisted(self) -> None:
         invoice = self.repository.create()
         image = self.repository.add_image(invoice.id, "hoa-don.png", "images/hoa-don.png")

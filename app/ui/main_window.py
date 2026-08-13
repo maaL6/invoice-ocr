@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -746,7 +747,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self.statusBar().showMessage(f"Đã điền sản phẩm: {product.name}", 3500)
 
     def _on_table_product_applied(self, row: int, product_value: object) -> None:
-        """Ghi nhớ alias tiềm năng; chỉ học khi ảnh đã xác nhận và người dùng bấm Lưu."""
+        """Ghi nhớ alias tiềm năng; học khi ảnh được xác nhận thành công."""
         if self._suppress_product_alias_signal or not isinstance(product_value, Product):
             return
         item = self.editor.model.item_at(row)
@@ -759,9 +760,16 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self._confirmed_ocr_images.discard(self._active_image_id)
             image = self.repository.get_image(self._active_image_id)
             if image is not None and image.ocr_status == "confirmed":
-                self._unconfirmed_ocr_images.add(image.id)
-                self._refresh_image_entry(replace(image, ocr_status="review"))
-                self._update_current_invoice_combo_label()
+                # Ghi xuống ngay để app/crash không mở lại dữ liệu đang sửa
+                # như thể ảnh vẫn còn được xác nhận.
+                updated = self._update_image_ocr_state(
+                    image.id,
+                    "review",
+                    confidence=image.ocr_confidence,
+                    message=image.ocr_message,
+                )
+                if updated is not None:
+                    self._unconfirmed_ocr_images.discard(image.id)
             else:
                 self._refresh_status_indicators()
 
@@ -772,17 +780,66 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if not self.editor.confirm_all_rows():
             self.statusBar().showMessage("Bảng chưa có dữ liệu để xác nhận", 3000)
             return
-        self._confirmed_ocr_images.add(self._active_image_id)
-        self._unconfirmed_ocr_images.discard(self._active_image_id)
+        # Xác nhận của người dùng là mốc chốt dữ liệu hiện tại. Hủy lượt kiểm
+        # tra đã được hẹn và vô hiệu mọi worker đang chạy trên snapshot cũ;
+        # nếu callback cũ tự điền sản phẩm sau đây, content_changed sẽ làm ảnh
+        # vừa chuyển xanh bị hủy xác nhận ngay lập tức.
+        self._review_timer.stop()
+        self._review_generation += 1
+        self._review_matches = []
+        self.editor.clear_review_feedback()
         image = self.repository.get_image(self._active_image_id)
-        if image is not None and image.ocr_status in {"review", "confirmed"}:
-            self._refresh_image_entry(replace(image, ocr_status="confirmed"))
-            self._update_current_invoice_combo_label()
-        self._mark_dirty()
+        if image is None:
+            self.editor.model.clear_confirmations()
+            self.statusBar().showMessage("Ảnh không còn tồn tại để xác nhận", 4000)
+            return
+        items = self.editor.invoice_items()
+        for item in items:
+            item.image_id = self._active_image_id
+        try:
+            _saved_items, confirmed_image = self.repository.confirm_image_items(
+                self.current_invoice.id,
+                self._active_image_id,
+                items,
+                confidence=image.ocr_confidence,
+                message=image.ocr_message,
+            )
+        except Exception as error:
+            self.editor.model.clear_confirmations()
+            self._confirmed_ocr_images.discard(self._active_image_id)
+            self._unconfirmed_ocr_images.add(self._active_image_id)
+            self._refresh_status_indicators()
+            QMessageBox.critical(
+                self, "Không thể xác nhận ảnh", f"Không thể lưu ảnh đã xác nhận:\n{error}"
+            )
+            return
+
+        self._confirmed_ocr_images.discard(self._active_image_id)
+        self._unconfirmed_ocr_images.discard(self._active_image_id)
+        self._refresh_image_entry(confirmed_image)
+        self._update_current_invoice_combo_label()
+
+        alias_errors: list[str] = []
+        for candidate in self.editor.alias_learning_candidates():
+            if candidate.product_id is None:
+                continue
+            product = self.product_repository.get(candidate.product_id)
+            if product is None:
+                continue
+            try:
+                if self._learn_product_alias(candidate.ocr_source_text, product):
+                    self.editor.model.mark_alias_learned(candidate.id)
+            except Exception as error:
+                alias_errors.append(str(error))
+
+        self._persisted_table_revision = self.editor.model.revision
         self._cache_active_image_items()
-        self.statusBar().showMessage(
-            "Đã đánh dấu xác nhận; bấm Lưu để ghi trạng thái", 4000
-        )
+        if alias_errors:
+            self.statusBar().showMessage(
+                "Đã xác nhận và lưu ảnh; chưa thể cập nhật một số alias", 5000
+            )
+        else:
+            self.statusBar().showMessage("Đã xác nhận và lưu ảnh", 4000)
 
     def _learn_product_alias(self, raw_text: str, product: Product) -> bool:
         """Ghi alias có xác nhận nếu chuỗi OCR đang thuộc sản phẩm khác."""
@@ -878,6 +935,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return None
         return RowFeedback(level=level, tooltip="\n".join(messages))
 
+    @staticmethod
+    def _is_exact_manual_product_name(value: str, product: Product) -> bool:
+        """So tên người dùng với tên canonical, không dùng fuzzy hay bỏ dấu."""
+        normalize = lambda text: unicodedata.normalize(  # noqa: E731
+            "NFC", " ".join(text.split())
+        ).casefold()
+        return bool(value.strip()) and normalize(value) == normalize(product.name)
+
     def _run_review_refresh(self) -> None:
         """Khớp sản phẩm + đối soát ở luồng nền trên snapshot bảng hiện tại."""
         if self._closing:
@@ -921,6 +986,18 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 return
             matches, audits = result  # type: ignore[misc]
             self._review_matches = list(matches)
+            manual_match_rejected_ids = {
+                item.id
+                for item, match in zip(items, matches, strict=True)
+                if self.editor.model.requires_exact_product_match(item.id)
+                and not (
+                    match.status == MATCH_OK
+                    and match.product is not None
+                    and self._is_exact_manual_product_name(
+                        item.description, match.product
+                    )
+                )
+            }
             assignments = [
                 (
                     item,
@@ -939,6 +1016,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 )
                 for item, match in zip(items, matches, strict=True)
                 if item.product_id is None
+                and item.id not in manual_match_rejected_ids
                 and match.product is not None
                 and (
                     match.status == MATCH_OK
@@ -953,12 +1031,23 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             if assignments and self.editor.model.apply_background_matches(assignments):
                 # content_changed đã hẹn lượt kiểm tra mới cho dữ liệu vừa tự điền.
                 return
-            feedback = {
-                item.id: row_feedback
-                for item, match, audit in zip(items, matches, audits, strict=True)
-                if not self.editor.model.is_item_confirmed(item.id)
-                if (row_feedback := self._row_feedback(match, audit)) is not None
-            }
+            feedback: dict[str, RowFeedback] = {}
+            for item, match, audit in zip(items, matches, audits, strict=True):
+                if self.editor.model.is_item_confirmed(item.id):
+                    continue
+                if item.id in manual_match_rejected_ids:
+                    feedback[item.id] = RowFeedback(
+                        level="warning",
+                        tooltip=(
+                            "Tên người dùng nhập không trùng chính xác với sản phẩm "
+                            "trong danh mục. Hệ thống giữ nguyên nội dung; hãy chọn "
+                            "một sản phẩm từ gợi ý nếu muốn liên kết sản phẩm."
+                        ),
+                    )
+                    continue
+                row_feedback = self._row_feedback(match, audit)
+                if row_feedback is not None:
+                    feedback[item.id] = row_feedback
             self.editor.show_review_feedback(
                 feedback,
                 total=len(items),

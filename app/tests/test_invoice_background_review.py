@@ -351,6 +351,72 @@ class InvoiceBackgroundReviewTest(unittest.TestCase):
         self.assertEqual("", tooltip)
         self.assertTrue(self.window._review_timer.isActive())
 
+    def test_background_match_does_not_modify_a_confirmed_row(self) -> None:
+        self._set_row(0, "Giấy A4", "2", "70000")
+        model = self.window.editor.model
+        reference = model.item_at(0)
+        self.assertIsNotNone(reference)
+        assert reference is not None
+
+        self.assertTrue(model.confirm_row(0))
+        applied = model.apply_background_matches(
+            [(reference, self._product("Giấy A4"), None)]
+        )
+
+        self.assertEqual(0, applied)
+        self.assertTrue(model.is_item_confirmed(reference.id))
+        self.assertIsNone(model.item_at(0).product_id)
+
+    def test_manual_ocr_name_edit_is_not_fuzzy_auto_applied(self) -> None:
+        self.window.editor.apply_ocr_rows(
+            [
+                {
+                    "description": "Giấy A4",
+                    "actual_quantity": "1",
+                    "ocr_source_text": "Giấy A4",
+                }
+            ]
+        )
+        self._run_review_sync()
+        model = self.window.editor.model
+        self.assertIsNotNone(model.item_at(0).product_id)
+
+        model.setData(
+            model.index(0, model.column_for_key("description")),
+            "Giấy A bốn theo yêu cầu",
+        )
+        self._run_review_sync()
+
+        item = model.item_at(0)
+        self.assertEqual("Giấy A bốn theo yêu cầu", item.description)
+        self.assertIsNone(item.product_id)
+        self.assertIn("giữ nguyên nội dung", self._feedback(0)[1])
+
+    def test_manual_ocr_name_edit_only_auto_binds_exact_canonical_name(self) -> None:
+        self.window.editor.apply_ocr_rows(
+            [
+                {
+                    "description": "Giấy A4",
+                    "actual_quantity": "1",
+                    "ocr_source_text": "Giấy A4",
+                }
+            ]
+        )
+        self._run_review_sync()
+        model = self.window.editor.model
+        description = model.index(0, model.column_for_key("description"))
+
+        model.setData(description, "Giay A4")
+        self._run_review_sync()
+        self.assertEqual("Giay A4", model.item_at(0).description)
+        self.assertIsNone(model.item_at(0).product_id)
+
+        model.setData(description, "  GIẤY   A4  ")
+        self._run_review_sync()
+        target = self._product("Giấy A4")
+        self.assertEqual(target.id, model.item_at(0).product_id)
+        self.assertEqual(target.name, model.item_at(0).description)
+
     def test_switching_invoice_discards_stale_background_result(self) -> None:
         self._set_row(0, "Giấy A4", "2", "70000")
 

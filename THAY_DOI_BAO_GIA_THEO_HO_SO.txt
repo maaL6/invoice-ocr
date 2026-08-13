@@ -30,7 +30,7 @@ Ngày thực hiện: 09/08/2026
 - Nếu hồ sơ có sản phẩm, chương trình dùng sản phẩm và đơn giá của hồ sơ đó.
 - Nếu alias đã được nhận diện nhưng báo giá hiện tại không có sản phẩm, chương trình
   hiển thị cảnh báo và không lấy sản phẩm/đơn giá từ hồ sơ khác.
-- Alias chỉ được học sau khi người dùng chọn sản phẩm, xác nhận ảnh và lưu hồ sơ.
+- Alias chỉ được học sau khi người dùng chọn sản phẩm và xác nhận ảnh thành công.
 - Một alias có thể có nhiều cách hiểu; chương trình dùng quy cách, model, đơn vị và
   ngữ cảnh để phân biệt.
 - Xóa hồ sơ không xóa alias toàn cục.
@@ -112,4 +112,3 @@ Ngày thực hiện: 09/08/2026
 - app/ocr_lab/main.py
 - app/tests/test_scoped_product_catalog.py
 - README.md
-

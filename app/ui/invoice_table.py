@@ -65,6 +65,7 @@ class RowFeedback:
 class _TableSnapshot:
     items: list[InvoiceItem]
     alias_dirty_item_ids: set[str]
+    manual_match_only_item_ids: set[str]
     confirmed_item_ids: set[str]
     match_review_feedback: dict[str, RowFeedback]
 
@@ -77,6 +78,7 @@ class InvoiceTableDraft:
     row_feedback: dict[str, RowFeedback]
     match_review_feedback: dict[str, RowFeedback]
     alias_dirty_item_ids: set[str]
+    manual_match_only_item_ids: set[str]
     confirmed_item_ids: set[str]
     undo_stack: list[_TableSnapshot]
     redo_stack: list[_TableSnapshot]
@@ -167,6 +169,10 @@ class InvoiceTableModel(QAbstractTableModel):
         # cảnh báo đối soát, trạng thái này phải còn sau lượt chạy nền kế tiếp.
         self._match_review_feedback: dict[str, RowFeedback] = {}
         self._alias_dirty_item_ids: set[str] = set()
+        # Sau khi người dùng sửa các trường nhận diện sản phẩm, không fuzzy
+        # auto-apply nữa. Dòng chỉ được gắn ID khi tên trùng chính xác danh mục
+        # hoặc khi người dùng chủ động chọn một sản phẩm từ gợi ý.
+        self._manual_match_only_item_ids: set[str] = set()
         self._confirmed_item_ids: set[str] = set()
         # Tăng sau mỗi thay đổi dữ liệu/cấu trúc có thể làm kết quả khớp hoặc
         # đối soát đang chạy ở nền trở nên lỗi thời.
@@ -234,6 +240,11 @@ class InvoiceTableModel(QAbstractTableModel):
         self._confirmed_item_ids.discard(item.id)
         if column.key in {"description", "product_code", "unit"} and item.product_id is not None:
             item.product_id = None
+        if (
+            column.key in {"description", "product_code", "unit"}
+            and item.ocr_source_text.strip()
+        ):
+            self._manual_match_only_item_ids.add(item.id)
         if (
             item.ocr_source_text.strip()
             and column.key in {"description", "product_code", "unit"}
@@ -347,6 +358,7 @@ class InvoiceTableModel(QAbstractTableModel):
             self._row_feedback.pop(removed.id, None)
             self._match_review_feedback.pop(removed.id, None)
             self._alias_dirty_item_ids.discard(removed.id)
+            self._manual_match_only_item_ids.discard(removed.id)
             self._confirmed_item_ids.discard(removed.id)
             del self._items[row]
         while len(self._items) < self.MINIMUM_ROWS:
@@ -365,6 +377,7 @@ class InvoiceTableModel(QAbstractTableModel):
         self._row_feedback.clear()
         self._match_review_feedback.clear()
         self._alias_dirty_item_ids.clear()
+        self._manual_match_only_item_ids.clear()
         self._confirmed_item_ids.clear()
         minimum = max(self.MINIMUM_ROWS, len(self._items) + 1)
         while len(self._items) < minimum:
@@ -381,6 +394,7 @@ class InvoiceTableModel(QAbstractTableModel):
         return _TableSnapshot(
             items=[replace(item) for item in snapshot.items],
             alias_dirty_item_ids=set(snapshot.alias_dirty_item_ids),
+            manual_match_only_item_ids=set(snapshot.manual_match_only_item_ids),
             confirmed_item_ids=set(snapshot.confirmed_item_ids),
             match_review_feedback=dict(snapshot.match_review_feedback),
         )
@@ -391,6 +405,7 @@ class InvoiceTableModel(QAbstractTableModel):
             row_feedback=dict(self._row_feedback),
             match_review_feedback=dict(self._match_review_feedback),
             alias_dirty_item_ids=set(self._alias_dirty_item_ids),
+            manual_match_only_item_ids=set(self._manual_match_only_item_ids),
             confirmed_item_ids=set(self._confirmed_item_ids),
             undo_stack=[self._copy_snapshot(value) for value in self._undo_stack],
             redo_stack=[self._copy_snapshot(value) for value in self._redo_stack],
@@ -404,6 +419,7 @@ class InvoiceTableModel(QAbstractTableModel):
         self._row_feedback = dict(draft.row_feedback)
         self._match_review_feedback = dict(draft.match_review_feedback)
         self._alias_dirty_item_ids = set(draft.alias_dirty_item_ids)
+        self._manual_match_only_item_ids = set(draft.manual_match_only_item_ids)
         self._confirmed_item_ids = set(draft.confirmed_item_ids)
         self._undo_stack = [self._copy_snapshot(value) for value in draft.undo_stack]
         self._redo_stack = [self._copy_snapshot(value) for value in draft.redo_stack]
@@ -533,6 +549,7 @@ class InvoiceTableModel(QAbstractTableModel):
         self._record_before_change()
         item = self._items[row]
         self._confirmed_item_ids.discard(item.id)
+        self._manual_match_only_item_ids.discard(item.id)
         had_feedback = self._combined_feedback(item.id) is not None
         self._row_feedback.pop(item.id, None)
         self._match_review_feedback.pop(item.id, None)
@@ -618,6 +635,13 @@ class InvoiceTableModel(QAbstractTableModel):
             self.confirmation_changed.emit()
         return True
 
+    def clear_confirmations(self) -> None:
+        """Đưa các dòng về chưa xác nhận khi commit ảnh thất bại."""
+        if not self._confirmed_item_ids:
+            return
+        self._confirmed_item_ids.clear()
+        self.confirmation_changed.emit()
+
     def all_content_rows_confirmed(self) -> bool:
         content_ids = {item.id for item in self._items if item.has_content()}
         return bool(content_ids) and content_ids <= self._confirmed_item_ids
@@ -631,6 +655,10 @@ class InvoiceTableModel(QAbstractTableModel):
 
     def is_item_confirmed(self, item_id: str) -> bool:
         return item_id in self._confirmed_item_ids
+
+    def requires_exact_product_match(self, item_id: str) -> bool:
+        """True khi dòng đã được người dùng sửa và không được fuzzy auto-apply."""
+        return item_id in self._manual_match_only_item_ids
 
     def mark_alias_candidate(self, item_id: str) -> None:
         self._alias_dirty_item_ids.add(item_id)
@@ -648,7 +676,11 @@ class InvoiceTableModel(QAbstractTableModel):
         targets: list[tuple[int, Product, RowFeedback | None]] = []
         for reference, product, review_feedback in assignments:
             row = self.row_for_item(reference)
-            if row < 0 or self._items[row].product_id is not None:
+            if (
+                row < 0
+                or self._items[row].product_id is not None
+                or self._items[row].id in self._confirmed_item_ids
+            ):
                 continue
             targets.append((row, product, review_feedback))
         if not targets:
@@ -783,6 +815,7 @@ class InvoiceTableModel(QAbstractTableModel):
         return _TableSnapshot(
             items=[replace(item) for item in self._items],
             alias_dirty_item_ids=set(self._alias_dirty_item_ids),
+            manual_match_only_item_ids=set(self._manual_match_only_item_ids),
             confirmed_item_ids=set(self._confirmed_item_ids),
             match_review_feedback=dict(self._match_review_feedback),
         )
@@ -791,6 +824,7 @@ class InvoiceTableModel(QAbstractTableModel):
         self.beginResetModel()
         self._items = [replace(item) for item in snapshot.items]
         self._alias_dirty_item_ids = set(snapshot.alias_dirty_item_ids)
+        self._manual_match_only_item_ids = set(snapshot.manual_match_only_item_ids)
         self._confirmed_item_ids = set(snapshot.confirmed_item_ids)
         self._match_review_feedback = dict(snapshot.match_review_feedback)
         self._row_feedback.clear()
