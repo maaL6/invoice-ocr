@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 from app.database.product_repository import ProductRepository
 from app.domain.product import Product, ProductImportPreview
 from app.services.product_excel_service import ProductExcelService
+from app.ui.screen_fit import fit_to_screen
 
 
 def _money(value: str) -> str:
@@ -40,7 +41,7 @@ class ProductImportPreviewDialog(QDialog):
         super().__init__(parent)
         self.preview = preview
         self.setWindowTitle("Xem trước nhập danh mục")
-        self.resize(1180, 720)
+        fit_to_screen(self, 1180, 720)
 
         summary = QLabel(
             f"Sheet: {preview.sheet_name}  •  {len(preview.rows)} sản phẩm hợp lệ  •  "
@@ -137,7 +138,7 @@ class ProductCatalogDialog(QDialog):
         if catalog_name.strip():
             title = f"{title} — {catalog_name.strip()}"
         self.setWindowTitle(title)
-        self.resize(1120, 578)
+        fit_to_screen(self, 1120, 578)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tìm theo tên sản phẩm — có thể gõ không dấu…")

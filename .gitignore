@@ -82,3 +82,6 @@ logs/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Dữ liệu test cục bộ (ảnh HEIC, bảng báo giá mẫu) - không commit
+test_data/

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.domain.invoice import Invoice
+from app.ui.screen_fit import fit_to_screen
 
 
 class ExportSelectionDialog(QDialog):
@@ -28,7 +29,7 @@ class ExportSelectionDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Chọn hồ sơ xuất Excel")
-        self.resize(520, 430)
+        fit_to_screen(self, 520, 430)
 
         hint = QLabel(
             "Chọn các hồ sơ cần xuất. Mỗi hồ sơ tạo một file Excel mới; "

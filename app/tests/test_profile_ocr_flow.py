@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -37,11 +38,30 @@ class _FakeOcrApiClient:
     result: OcrRunResult | None = None
     error: str | None = None
     errors_by_key: dict[str, str] = {}
+    errors_by_model: dict[str, str] = {}
+    batch_errors_by_key: dict[str, str] = {}
+    # Ảnh "hỏng" theo thứ tự xuất hiện (từ 0): API luôn trả HTTP 400 cho request chứa nó.
+    bad_image_index: int | None = None
+    seen_names: list[str] = []
     calls: list[dict[str, object]] = []
     gate: threading.Event | None = None
     lock = threading.Lock()
     active = 0
     max_active = 0
+
+    @classmethod
+    def _raise_if_bad_image(cls, names: list[str]) -> None:
+        with cls.lock:
+            for name in names:
+                if name not in cls.seen_names:
+                    cls.seen_names.append(name)
+            index = cls.bad_image_index
+            bad = index is not None and len(cls.seen_names) > index
+            bad = bad and cls.seen_names[index] in names  # type: ignore[index]
+        if bad:
+            raise OcrApiError(
+                'API trả HTTP 400: {"error":{"message":"Unable to process input image."}}'
+            )
 
     def run(
         self,
@@ -60,6 +80,8 @@ class _FakeOcrApiClient:
             cls.calls.append(
                 {
                     "profile_id": profile.id,
+                    "model": profile.model,
+                    "batch": 1,
                     "api_key": api_key,
                     "filename": filename,
                     "mime_type": mime_type,
@@ -70,6 +92,9 @@ class _FakeOcrApiClient:
         try:
             if cls.gate is not None:
                 cls.gate.wait(timeout=5)
+            cls._raise_if_bad_image([filename])
+            if profile.model in cls.errors_by_model:
+                raise OcrApiError(cls.errors_by_model[profile.model])
             if api_key in cls.errors_by_key:
                 raise OcrApiError(cls.errors_by_key[api_key])
             if cls.error:
@@ -80,6 +105,37 @@ class _FakeOcrApiClient:
         finally:
             with cls.lock:
                 cls.active -= 1
+
+    def run_batch(
+        self,
+        profile: ApiProfile,
+        images: list[object],
+        *,
+        api_key: str = "",
+        prompt: str = "",
+    ) -> list[OcrRunResult]:
+        cls = type(self)
+        with cls.lock:
+            cls.calls.append(
+                {
+                    "profile_id": profile.id,
+                    "model": profile.model,
+                    "batch": len(images),
+                    "api_key": api_key,
+                    "filename": ",".join(str(getattr(i, "filename", "")) for i in images),
+                    "prompt": prompt,
+                }
+            )
+        cls._raise_if_bad_image([str(getattr(i, "filename", "")) for i in images])
+        if profile.model in cls.errors_by_model:
+            raise OcrApiError(cls.errors_by_model[profile.model])
+        if api_key in cls.batch_errors_by_key:
+            raise OcrApiError(cls.batch_errors_by_key[api_key])
+        if api_key in cls.errors_by_key:
+            raise OcrApiError(cls.errors_by_key[api_key])
+        if cls.result is None:
+            raise AssertionError("_FakeOcrApiClient chưa được gán kết quả.")
+        return [cls.result for _ in images]
 
 
 class ProfileOcrFlowTest(unittest.TestCase):
@@ -106,6 +162,10 @@ class ProfileOcrFlowTest(unittest.TestCase):
         _FakeOcrApiClient.result = None
         _FakeOcrApiClient.error = None
         _FakeOcrApiClient.errors_by_key = {}
+        _FakeOcrApiClient.errors_by_model = {}
+        _FakeOcrApiClient.batch_errors_by_key = {}
+        _FakeOcrApiClient.bad_image_index = None
+        _FakeOcrApiClient.seen_names = []
         _FakeOcrApiClient.calls = []
         _FakeOcrApiClient.gate = None
         _FakeOcrApiClient.active = 0
@@ -399,7 +459,7 @@ class ProfileOcrFlowTest(unittest.TestCase):
         _FakeOcrApiClient.result = self._success_result()
         _FakeOcrApiClient.errors_by_key = {
             "bad-1": "API trả HTTP 401",
-            "bad-2": "API trả HTTP 500",
+            "bad-2": "Phản hồi lạ không rõ nguyên nhân",
         }
 
         self.window._request_all_ocr()
@@ -412,7 +472,12 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertEqual(4, self.window._bulk_ocr_success)
         config = self.window._ocr_config
         assert config is not None
-        self.assertEqual(("bad-1", "bad-2"), config.disabled_api_keys)
+        # 401 là key hỏng thật nên được ghi lại; lỗi không rõ chỉ loại key trong
+        # lượt chạy này, không được đánh dấu "* " vĩnh viễn.
+        self.assertEqual(("bad-1",), config.disabled_api_keys)
+        persisted = self.window.ocr_settings_store.load()
+        assert persisted is not None
+        self.assertEqual(("bad-1",), persisted.disabled_api_keys)
 
     def test_all_failed_keys_terminate_every_queued_image(self) -> None:
         self.window._create_invoice()
@@ -444,15 +509,318 @@ class ProfileOcrFlowTest(unittest.TestCase):
 
         called_keys = [str(call["api_key"]) for call in _FakeOcrApiClient.calls]
         self.assertEqual(set(keys), set(called_keys))
-        self.assertTrue(all(called_keys.count(key) == 1 for key in keys))
+        # Timeout chỉ làm key bị bỏ qua sau 2 lần lỗi liên tiếp.
+        self.assertTrue(all(called_keys.count(key) <= 2 for key in keys))
         self.assertEqual(5, self.window._bulk_ocr_done)
         self.assertEqual(0, self.window._bulk_ocr_success)
         self.assertEqual(5, len(self.window._bulk_ocr_errors))
         config = self.window._ocr_config
         assert config is not None
-        self.assertEqual(keys, config.disabled_api_keys)
+        # Timeout là lỗi tạm thời: key bị bỏ qua trong lượt này nhưng không bị
+        # đánh dấu "* " vào cấu hình.
+        self.assertEqual((), config.disabled_api_keys)
+        self.assertEqual(keys, config.active_api_keys)
+        self.assertIn("key loại 3", self.window.statusBar().currentMessage())
         images = self.repository.list_images(self.window.current_invoice.id)  # type: ignore[union-attr]
         self.assertTrue(all(image.ocr_status == "error" for image in images))
+
+    def test_high_demand_keeps_keys_and_tells_user_to_change_model(self) -> None:
+        self.window._create_invoice()
+        self.window._import_images([self.source_image])
+        self._wait_for_background()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        keys = ("key-1", "key-2")
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile, api_keys=keys, parallelism=2, key_limit=2
+        )
+        _FakeOcrApiClient.errors_by_key = {
+            key: 'API trả HTTP 503: {"error":{"message":"gemini-3.5-flash is '
+            'currently experiencing high demand","code":"service_unavailable"}}'
+            for key in keys
+        }
+
+        with patch("app.ui.main_window.QMessageBox.warning") as warning:
+            self.window._request_all_ocr()
+            self._wait_for_background()
+
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        self.assertEqual(keys, config.active_api_keys)
+        persisted = self.window.ocr_settings_store.load()
+        self.assertTrue(persisted is None or persisted.disabled_api_keys == ())
+        warning.assert_called_once()
+        text = warning.call_args.args[2]
+        self.assertIn("đổi sang model khác", text)
+        self.assertIn("gemini-3.5-flash", text)
+
+    # ---- gộp ảnh và tự đổi model -------------------------------------------
+    def _import_many(self, count: int, prefix: str = "grp") -> list[Path]:
+        self.window._create_invoice()
+        sources: list[Path] = []
+        for index in range(count):
+            source = self.data_dir / f"{prefix}-{index}.png"
+            image = QImage(64, 48, QImage.Format.Format_RGB32)
+            image.fill(0xFF224466 + index * 7)
+            self.assertTrue(image.save(str(source)))
+            sources.append(source)
+        self.window._import_images(sources)
+        self._wait_for_background()
+        return sources
+
+    def _import_more(self, prefix: str, count: int) -> None:
+        sources: list[Path] = []
+        for index in range(count):
+            source = self.data_dir / f"{prefix}-{index}.png"
+            image = QImage(64, 48, QImage.Format.Format_RGB32)
+            image.fill(0xFF883322 + index * 11)
+            self.assertTrue(image.save(str(source)))
+            sources.append(source)
+        self.window._import_images(sources)
+        self._wait_for_background()
+
+    def _gemini_config(self, *, keys=("k1", "k2"), fallbacks=(), batch=4, **kwargs):
+        profile = replace(
+            next(i for i in built_in_profiles() if i.id == "preset-google-gemini"),
+            model="m-8",
+        )
+        return OcrRunConfig(
+            profile=profile,
+            api_keys=keys,
+            fallback_models=fallbacks,
+            batch_size=batch,
+            parallelism=kwargs.get("parallelism", 1),
+            key_limit=kwargs.get("key_limit", len(keys)),
+        )
+
+    def _image_states(self) -> list[tuple[str, str]]:
+        invoice_id = self.window.current_invoice.id  # type: ignore[union-attr]
+        return [(i.ocr_status, i.ocr_message or "") for i in self.repository.list_images(invoice_id)]
+
+    def test_bulk_ocr_groups_images_evenly_and_sends_one_request_per_group(self) -> None:
+        self._import_many(5)
+        self.window._ocr_config = self._gemini_config()
+        _FakeOcrApiClient.result = self._success_result()
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        # 5 ảnh, tối đa 4 ảnh/request -> chia đều 3 + 2, không phải 4 + 1.
+        self.assertEqual(
+            [3, 2], [int(c["batch"]) for c in _FakeOcrApiClient.calls]
+        )
+        self.assertEqual(5, self.window._bulk_ocr_success)
+        self.assertTrue(all(status == "review" for status, _ in self._image_states()))
+
+    def test_batch_size_one_keeps_one_request_per_image(self) -> None:
+        self._import_many(3)
+        self.window._ocr_config = self._gemini_config(batch=1)
+        _FakeOcrApiClient.result = self._success_result()
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        self.assertEqual([1, 1, 1], [int(c["batch"]) for c in _FakeOcrApiClient.calls])
+
+    def test_failed_group_is_retried_whole_with_another_key_not_split(self) -> None:
+        self._import_many(4)
+        self.window._ocr_config = self._gemini_config()
+        _FakeOcrApiClient.result = self._success_result()
+        # API trả thiếu ảnh: lỗi của cả nhóm, không phải lỗi của key.
+        _FakeOcrApiClient.batch_errors_by_key = {
+            "k1": "API trả thiếu ảnh số 3 trong nhóm 4 ảnh."
+        }
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        self.assertEqual(
+            [("k1", 4), ("k2", 4)],
+            [(str(c["api_key"]), int(c["batch"])) for c in _FakeOcrApiClient.calls],
+        )
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        self.assertEqual(4, self.window._bulk_ocr_success)
+
+    def test_overloaded_model_switches_to_fallback_keeping_every_key(self) -> None:
+        self._import_many(4)
+        self.window._ocr_config = self._gemini_config(fallbacks=("m-7", "m-6"))
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_model = {
+            "m-8": 'API trả HTTP 503: {"error":{"message":"high demand"}}'
+        }
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        calls = [(str(c["model"]), int(c["batch"])) for c in _FakeOcrApiClient.calls]
+        # Thử model chính một lần, rồi nguyên cả nhóm 4 ảnh chạy lại bằng model
+        # dự phòng (key nào cũng được vì key không hỏng).
+        self.assertEqual([("m-8", 4), ("m-7", 4)], calls)
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        self.assertEqual(4, self.window._bulk_ocr_success)
+        for status, message in self._image_states():
+            self.assertEqual("review", status)
+            self.assertIn("model dự phòng m-7", message)
+
+    def test_bad_image_in_a_group_is_split_so_good_images_survive(self) -> None:
+        self._import_many(5)
+        self.window._ocr_config = self._gemini_config(batch=3)
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.bad_image_index = 1
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        states = [status for status, _message in self._image_states()]
+        # Chỉ đúng ảnh hỏng báo lỗi; các ảnh tốt cùng nhóm vẫn nhận diện được.
+        self.assertEqual(1, states.count("error"))
+        self.assertEqual(4, states.count("review"))
+        self.assertEqual(4, self.window._bulk_ocr_success)
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        self.assertEqual(0, len(self.window._bulk.disabled))
+        self.assertTrue(any(int(c["batch"]) == 1 for c in _FakeOcrApiClient.calls))
+
+    def test_bad_single_image_fails_once_without_burning_keys(self) -> None:
+        self._import_many(3)
+        self.window._ocr_config = self._gemini_config(batch=1, keys=("k1", "k2", "k3"))
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.bad_image_index = 1
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        states = [status for status, _message in self._image_states()]
+        self.assertEqual(1, states.count("error"))
+        self.assertEqual(2, states.count("review"))
+        self.assertEqual(0, len(self.window._bulk.disabled))
+        # Ảnh hỏng chỉ bị gửi đúng một lần, không thử lại bằng key khác.
+        bad_name = _FakeOcrApiClient.seen_names[1]
+        self.assertEqual(
+            1, sum(1 for c in _FakeOcrApiClient.calls if c["filename"] == bad_name)
+        )
+
+    def test_timeout_makes_model_rest_and_switches_to_fallback(self) -> None:
+        self._import_many(4)
+        self.window._ocr_config = self._gemini_config(fallbacks=("m-7",))
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_model = {"m-8": "API không phản hồi trong 360 giây."}
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        calls = [(str(c["model"]), int(c["batch"])) for c in _FakeOcrApiClient.calls]
+        self.assertEqual([("m-8", 4), ("m-7", 4)], calls)
+        self.assertEqual(4, self.window._bulk_ocr_success)
+        self.assertEqual(0, len(self.window._bulk.disabled))
+
+    def test_single_image_bad_request_is_not_retried_with_other_keys(self) -> None:
+        self._prepare_invoice_with_image()
+        self.window._ocr_config = self._gemini_config(keys=("k1", "k2", "k3"))
+        _FakeOcrApiClient.bad_image_index = 0
+        _FakeOcrApiClient.result = self._success_result()
+        with patch.object(QMessageBox, "warning") as warning:
+            self.window._request_ocr()
+            self._wait_for_background()
+
+        self.assertEqual(1, len(_FakeOcrApiClient.calls))
+        self.assertEqual(1, warning.call_count)
+
+    def test_cooling_model_is_skipped_by_the_next_run(self) -> None:
+        self._import_many(2)
+        self.window._ocr_config = self._gemini_config(fallbacks=("m-7",), batch=1)
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_model = {"m-8": "API trả HTTP 503: high demand"}
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        _FakeOcrApiClient.calls = []
+        self._import_more("later", 2)
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        self.assertTrue(_FakeOcrApiClient.calls)
+        self.assertEqual({"m-7"}, {str(c["model"]) for c in _FakeOcrApiClient.calls})
+
+    def test_model_gone_404_switches_model_for_the_whole_session(self) -> None:
+        self._import_many(2)
+        self.window._ocr_config = self._gemini_config(fallbacks=("m-7",), batch=1)
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_model = {
+            "m-8": 'API trả HTTP 404: {"error":{"message":"This model models/m-8 is no longer available"}}'
+        }
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        router = self.window._ocr_model_router()
+        self.assertEqual("m-7", router.current_model())
+        self.assertEqual(2, self.window._bulk_ocr_success)
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+
+    def test_rejected_key_still_marked_while_models_stay_put(self) -> None:
+        self._import_many(2)
+        self.window._ocr_config = self._gemini_config(fallbacks=("m-7",), batch=1)
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_key = {"k1": "API trả HTTP 401: unauthorized"}
+
+        self.window._request_all_ocr()
+        self._wait_for_background()
+
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual(("k1",), config.disabled_api_keys)
+        self.assertEqual("m-8", self.window._ocr_model_router().current_model())
+        self.assertEqual(2, self.window._bulk_ocr_success)
+
+    def test_all_models_overloaded_ends_with_errors_and_keeps_keys(self) -> None:
+        self._import_many(2)
+        self.window._ocr_config = self._gemini_config(fallbacks=("m-7",), batch=2)
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_model = {
+            "m-8": "API trả HTTP 503: high demand",
+            "m-7": "API trả HTTP 503: high demand",
+        }
+
+        with patch("app.ui.main_window.QMessageBox.warning") as warning:
+            self.window._request_all_ocr()
+            self._wait_for_background()
+
+        self.assertEqual(0, self.window._bulk_ocr_success)
+        self.assertEqual(2, len(self.window._bulk_ocr_errors))
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        warning.assert_called_once()
+
+    def test_single_image_switches_model_on_overload(self) -> None:
+        image = self._prepare_invoice_with_image()
+        self.window._ocr_config = self._gemini_config(fallbacks=("m-7",))
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_model = {"m-8": "API trả HTTP 503: high demand"}
+
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        self.assertEqual(
+            [("m-8", "k1"), ("m-7", "k1")],
+            [(str(c["model"]), str(c["api_key"])) for c in _FakeOcrApiClient.calls],
+        )
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
 
     def test_empty_ocr_result_tries_other_active_keys_without_disabling_them(
         self,
@@ -733,6 +1101,34 @@ class ProfileOcrFlowTest(unittest.TestCase):
         self.assertIsNone(self.repository.get_image_ocr_payload(image.id))
         self.assertEqual([], self.window.editor.invoice_items())
         self.assertTrue(self.window.image_viewer.ocr_button.isEnabled())
+
+    def test_single_recognition_rate_limit_retries_without_marking_key(self) -> None:
+        image = self._prepare_invoice_with_image()
+        profile = next(
+            item for item in built_in_profiles() if item.id == "preset-google-gemini"
+        )
+        self.window._ocr_config = OcrRunConfig(
+            profile=profile,
+            api_keys=("busy-key", "good-key"),
+        )
+        _FakeOcrApiClient.result = self._success_result()
+        _FakeOcrApiClient.errors_by_key = {
+            "busy-key": "API trả HTTP 429: RESOURCE_EXHAUSTED"
+        }
+
+        self.window._request_ocr()
+        self._wait_for_background()
+
+        self.assertEqual(
+            ["busy-key", "good-key"],
+            [str(call["api_key"]) for call in _FakeOcrApiClient.calls],
+        )
+        config = self.window._ocr_config
+        assert config is not None
+        self.assertEqual((), config.disabled_api_keys)
+        stored = self.repository.get_image(image.id)
+        assert stored is not None
+        self.assertEqual("review", stored.ocr_status)
 
     def test_single_recognition_disables_failed_key_and_retries_next_key(
         self,

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.database.repositories import InvoiceRepository
+from app.ui.screen_fit import fit_to_screen
 
 
 class HistoryDialog(QDialog):
@@ -29,7 +30,7 @@ class HistoryDialog(QDialog):
         self._build_ui()
         self._populate()
         self.setWindowTitle("Lịch sử hồ sơ")
-        self.resize(800, 500)
+        fit_to_screen(self, 800, 500)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)

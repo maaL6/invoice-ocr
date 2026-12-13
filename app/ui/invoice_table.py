@@ -51,6 +51,10 @@ class InvoiceColumn:
     title: str
     width: int
     alignment: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft
+    # Co lại tới đây khi khung bảng hẹp (màn hình nhỏ) mà vẫn đọc được tiêu đề.
+    min_width: int = 0
+    # Tiêu đề ngắn dùng khi cột bị co hẹp; rỗng thì giữ nguyên tiêu đề đầy đủ.
+    compact_title: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,14 +113,29 @@ ROW_FEEDBACK_COLORS = {
 
 # Các key này là giao diện chung giữa SQLite, bảng nhập liệu và OCR trong tương lai.
 INVOICE_COLUMNS: tuple[InvoiceColumn, ...] = (
-    InvoiceColumn("line_number", "Số\nTT", 42, Qt.AlignmentFlag.AlignCenter),
-    InvoiceColumn("description", "Tên, nhãn hiệu, quy cách,\nphẩm chất vật tư, dụng cụ,\nsản phẩm, hàng hóa", 190),
-    InvoiceColumn("product_code", "Mã\nsố", 52, Qt.AlignmentFlag.AlignCenter),
-    InvoiceColumn("unit", "Đơn vị\ntính", 52, Qt.AlignmentFlag.AlignCenter),
-    InvoiceColumn("requested_quantity", "Số lượng\nyêu cầu", 70, Qt.AlignmentFlag.AlignRight),
-    InvoiceColumn("actual_quantity", "Số lượng\nthực xuất", 70, Qt.AlignmentFlag.AlignRight),
-    InvoiceColumn("unit_price", "Đơn giá", 75, Qt.AlignmentFlag.AlignRight),
-    InvoiceColumn("amount", "Thành tiền", 85, Qt.AlignmentFlag.AlignRight),
+    InvoiceColumn("line_number", "Số\nTT", 42, Qt.AlignmentFlag.AlignCenter, min_width=32),
+    InvoiceColumn(
+        "description",
+        "Tên, nhãn hiệu, quy cách,\nphẩm chất vật tư, dụng cụ,\nsản phẩm, hàng hóa",
+        190,
+        min_width=100,
+        compact_title="Tên hàng hóa,\nquy cách",
+    ),
+    InvoiceColumn("product_code", "Mã\nsố", 52, Qt.AlignmentFlag.AlignCenter, min_width=40),
+    InvoiceColumn(
+        "unit", "Đơn vị\ntính", 52, Qt.AlignmentFlag.AlignCenter,
+        min_width=40, compact_title="ĐVT",
+    ),
+    InvoiceColumn(
+        "requested_quantity", "Số lượng\nyêu cầu", 70, Qt.AlignmentFlag.AlignRight,
+        min_width=46, compact_title="Yêu\ncầu",
+    ),
+    InvoiceColumn(
+        "actual_quantity", "Số lượng\nthực xuất", 70, Qt.AlignmentFlag.AlignRight,
+        min_width=46, compact_title="Thực\nxuất",
+    ),
+    InvoiceColumn("unit_price", "Đơn giá", 75, Qt.AlignmentFlag.AlignRight, min_width=58),
+    InvoiceColumn("amount", "Thành tiền", 85, Qt.AlignmentFlag.AlignRight, min_width=66),
 )
 
 
@@ -163,6 +182,7 @@ class InvoiceTableModel(QAbstractTableModel):
         super().__init__(parent)
         self.invoice_id = ""
         self.image_id = ""
+        self._compact_headers = False
         self._items: list[InvoiceItem] = []
         self._row_feedback: dict[str, RowFeedback] = {}
         # Cảnh báo do hệ thống đã tự áp một kết quả khớp mức trung bình. Khác
@@ -208,11 +228,22 @@ class InvoiceTableModel(QAbstractTableModel):
             return int(column.alignment | vertical)
         return None
 
+    def set_compact_headers(self, compact: bool) -> None:
+        if compact == self._compact_headers:
+            return
+        self._compact_headers = compact
+        self.headerDataChanged.emit(
+            Qt.Orientation.Horizontal, 0, len(INVOICE_COLUMNS) - 1
+        )
+
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> object:
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         if orientation == Qt.Orientation.Horizontal and 0 <= section < len(INVOICE_COLUMNS):
-            return INVOICE_COLUMNS[section].title
+            column = INVOICE_COLUMNS[section]
+            if self._compact_headers and column.compact_title:
+                return column.compact_title
+            return column.title
         return None
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
@@ -1336,6 +1367,82 @@ class InvoiceTableView(QTableView):
         self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.horizontalHeader().setStretchLastSection(True)
         self.setWordWrap(True)
+        # Tự co các cột cho vừa khung khi màn hình nhỏ; người dùng kéo cột
+        # bằng tay thì không tự chỉnh nữa.
+        self._auto_fitting = False
+        self._user_resized_columns = False
+        self._layout_mode = "auto"
+        self.horizontalHeader().sectionResized.connect(self._on_section_resized)
+        self.viewport().installEventFilter(self)
+
+    def apply_default_column_widths(self) -> None:
+        self._user_resized_columns = False
+        self._fit_columns()
+
+    def set_layout_mode(self, mode: str) -> None:
+        """auto: tự co theo khung · compact: luôn gọn · full: luôn độ rộng mặc định."""
+        self._layout_mode = mode
+        self.apply_default_column_widths()
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:
+        if watched is self.viewport() and event.type() == QEvent.Type.Resize:
+            QTimer.singleShot(0, self._fit_columns)
+        return super().eventFilter(watched, event)
+
+    def _on_section_resized(self, *_args: object) -> None:
+        if self._auto_fitting:
+            return
+        header = self.horizontalHeader()
+        dragging = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+        if dragging and header.underMouse():
+            self._user_resized_columns = True
+
+    def _fit_columns(self) -> None:
+        if self._user_resized_columns:
+            return
+        base = [column.width for column in INVOICE_COLUMNS]
+        shrinkable = [
+            max(0, column.width - column.min_width) for column in INVOICE_COLUMNS
+        ]
+        # Chưa hiển thị thì kích thước khung chưa thật: giữ độ rộng mặc định.
+        available = self.viewport().width() if self.isVisible() else sum(base)
+        if available <= 0:
+            return
+        excess = sum(base) - available
+        if self._layout_mode == "full":
+            excess = 0
+        ratio = 0.0
+        if self._layout_mode == "compact":
+            ratio = 1.0
+        elif excess > 0 and sum(shrinkable) > 0:
+            ratio = min(1.0, excess / sum(shrinkable))
+        widths = [round(width - room * ratio) for width, room in zip(base, shrinkable)]
+        description = next(
+            i for i, column in enumerate(INVOICE_COLUMNS) if column.key == "description"
+        )
+        if self._layout_mode == "compact" and available > sum(widths):
+            # Bảng gọn nhưng còn chỗ thừa: dành cho cột tên.
+            widths[description] += available - sum(widths)
+        elif self._layout_mode != "full" and excess > 0 and ratio < 1.0:
+            # Làm tròn có thể lệch 1-2px làm hiện thanh cuộn ngang: cột tên bù lại.
+            widths[description] -= sum(widths) - available
+        self._auto_fitting = True
+        try:
+            for index, width in enumerate(widths):
+                if self.columnWidth(index) != width:
+                    self.setColumnWidth(index, width)
+            if self._layout_mode == "compact":
+                compact = True
+            elif self._layout_mode == "full":
+                compact = False
+            else:
+                compact = widths[description] < INVOICE_COLUMNS[description].width - 20
+            model = self.model()
+            if isinstance(model, InvoiceTableModel):
+                model.set_compact_headers(compact)
+            self.horizontalHeader().setMinimumHeight(52 if compact else 76)
+        finally:
+            self._auto_fitting = False
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         index = self.indexAt(event.position().toPoint())
@@ -1689,6 +1796,8 @@ class InvoiceTableEditor(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("tablePanel")
+        self._compact_header = False
+        self._layout_mode = "auto"
         self.title = QLabel("Bảng phiếu xuất kho")
         self.title.setObjectName("panelTitle")
         self.unconfirmed_count = QLabel(self)
@@ -1722,8 +1831,7 @@ class InvoiceTableEditor(QFrame):
         self.table = InvoiceTableView(product_repository, self)
         self.table.setModel(self.model)
         self.table.row_confirmed.connect(self._on_row_confirmed)
-        for index, column in enumerate(INVOICE_COLUMNS):
-            self.table.setColumnWidth(index, column.width)
+        self.table.apply_default_column_widths()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 16, 14, 14)
@@ -1804,12 +1912,37 @@ class InvoiceTableEditor(QFrame):
         self._update_unconfirmed_count()
         return confirmed
 
+    def set_layout_mode(self, mode: str) -> None:
+        self._layout_mode = mode
+        self.table.set_layout_mode(mode)
+        self._update_header_compactness()
+
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)
+        self._update_header_compactness()
+
+    def _update_header_compactness(self) -> None:
+        # Khung hẹp (màn hình nhỏ): rút gọn chữ ở hàng đầu để không bị cắt nút.
+        if self._layout_mode == "compact":
+            compact = True
+        elif self._layout_mode == "full":
+            compact = False
+        else:
+            compact = self.width() < 600
+        if compact == self._compact_header:
+            return
+        self._compact_header = compact
+        self.title.setText("Phiếu xuất kho" if compact else "Bảng phiếu xuất kho")
+        self.lookup_button.setText("Tra SP…" if compact else "Tra sản phẩm…")
+        margins = (8, 12, 8, 8) if compact else (14, 16, 14, 14)
+        self.layout().setContentsMargins(*margins)
+        self._update_unconfirmed_count()
+
     def _update_unconfirmed_count(self) -> None:
         count = self.model.unconfirmed_content_row_count()
         confirmed = self.model.all_content_rows_confirmed()
-        self.unconfirmed_count.setText(
-            "Đã xác nhận" if confirmed else f"{count} dòng chưa xác nhận"
-        )
+        pending = f"{count} chưa xác nhận" if self._compact_header else f"{count} dòng chưa xác nhận"
+        self.unconfirmed_count.setText("Đã xác nhận" if confirmed else pending)
         if self.unconfirmed_count.property("confirmed") != confirmed:
             self.unconfirmed_count.setProperty("confirmed", confirmed)
             self.unconfirmed_count.style().unpolish(self.unconfirmed_count)

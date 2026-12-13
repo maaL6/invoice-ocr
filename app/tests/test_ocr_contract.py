@@ -13,7 +13,6 @@ from app.ocr.models import (
     normalize_ocr_document_date,
     normalize_ocr_payload,
 )
-from app.ocr_lab.profile_store import ApiProfileStore
 from app.ui.invoice_table import INVOICE_COLUMNS
 
 
@@ -121,25 +120,6 @@ class OcrContractTest(unittest.TestCase):
         self.assertEqual((), result.rows)
         self.assertIn("Giấy A4", result.raw_text)
         self.assertTrue(result.warnings)
-
-    def test_profile_store_never_has_an_api_key_field(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "profiles.json"
-            store = ApiProfileStore(path)
-            profile = ApiProfile(
-                id="custom-1",
-                name="API nội bộ",
-                request_mode="multipart",
-                endpoint="https://example.test/ocr",
-            )
-
-            store.save(profile)
-            stored_text = path.read_text(encoding="utf-8")
-            restored = store.list_all()
-
-        self.assertNotIn('"api_key":', stored_text)
-        self.assertEqual([profile], restored)
-        self.assertEqual(profile.to_dict(), json.loads(stored_text)[0])
 
 
 if __name__ == "__main__":

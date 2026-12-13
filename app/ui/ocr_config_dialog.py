@@ -10,21 +10,30 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from app.ocr.api_client import ModelListResult, OcrApiClient
+from app.ocr.api_client import MAX_BATCH_IMAGES, ModelListResult, OcrApiClient
 from app.ocr.models import DEFAULT_TABLE_PROMPT, ApiProfile, built_in_profiles
 from app.ocr.settings import OcrRunConfig, OcrSettingsStore, SessionCredentialStore
+from app.ui.ui_settings import LAYOUT_AUTO, LAYOUT_MODES, normalize_layout_mode
 from app.ui.background_task import BackgroundDispatchMixin
+from app.ui.screen_fit import fit_to_screen
+
+
+# Thử với 3 model này trên ảnh thật: đọc đúng số lượng, nhanh hơn các lựa chọn
+# còn lại (2.5-flash đã bị 404, bản -pro bị hạn mức 0 ở gói free).
+DEFAULT_FALLBACK_MODELS = ("gemini-3.7-flash", "gemini-3.6-flash")
 
 
 class _ApiKeysEdit(QPlainTextEdit):
@@ -45,6 +54,7 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         api_client: OcrApiClient,
         *,
         current: OcrRunConfig | None = None,
+        layout_mode: str = LAYOUT_AUTO,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -126,16 +136,57 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         parallel_layout.addWidget(self.key_limit)
         parallel_layout.addStretch(1)
 
+        self.fallback_models = QPlainTextEdit()
+        self.fallback_models.setPlaceholderText("Mỗi dòng một model, theo thứ tự ưu tiên")
+        self.fallback_models.setMaximumHeight(64)
+        self.fallback_hint = QLabel(
+            "Khi model chính quá tải (503) hoặc không còn dùng được (404), app tự "
+            "chuyển sang model này, rồi thử lại model chính sau vài phút. Ảnh do model "
+            "dự phòng đọc được ghi chú trong kết quả."
+        )
+        self.fallback_hint.setObjectName("mutedText")
+        self.fallback_hint.setWordWrap(True)
+
+        self.batch_size = QSpinBox()
+        self.batch_size.setRange(1, MAX_BATCH_IMAGES)
+        self.batch_size.setValue(MAX_BATCH_IMAGES)
+        self.batch_size.setSuffix(" ảnh/request")
+        self.batch_hint = QLabel(
+            "Chỉ áp dụng cho Google AI (Gemini). Gộp 2–4 ảnh mỗi request để giảm số lượt "
+            "gọi; nhóm nhiều hơn dễ mất dòng và chạy lâu."
+        )
+        self.batch_hint.setObjectName("mutedText")
+        self.batch_hint.setWordWrap(True)
+
+        self.layout_mode_combo = QComboBox()
+        for mode, label in LAYOUT_MODES:
+            self.layout_mode_combo.addItem(label, mode)
+        self.layout_mode_combo.setCurrentIndex(
+            max(0, self.layout_mode_combo.findData(normalize_layout_mode(layout_mode)))
+        )
+        self.layout_mode_hint = QLabel(
+            "Chế độ gọn thu nhỏ thanh bên, rút gọn tiêu đề và co các cột bảng cho vừa "
+            "màn hình nhỏ. Tự động: chỉ gọn khi cửa sổ hẹp."
+        )
+        self.layout_mode_hint.setObjectName("mutedText")
+        self.layout_mode_hint.setWordWrap(True)
+
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.addRow("Nhà cung cấp", self.provider_combo)
         form.addRow("Endpoint", self.endpoint)
         form.addRow("Model", model_row)
+        form.addRow("Model dự phòng", self.fallback_models)
+        form.addRow("", self.fallback_hint)
         form.addRow("API keys", self.api_key)
         form.addRow("", self.key_hint)
         form.addRow("", settings_buttons)
         form.addRow("Xử lý song song", parallel_row)
+        form.addRow("Gộp ảnh", self.batch_size)
+        form.addRow("", self.batch_hint)
         form.addRow("Timeout", self.timeout_seconds)
+        form.addRow("Giao diện", self.layout_mode_combo)
+        form.addRow("", self.layout_mode_hint)
 
         note = QLabel(
             "Prompt và định dạng kết quả do ứng dụng quản lý để mọi lần OCR trả về cùng cấu trúc."
@@ -152,10 +203,19 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.button_box.accepted.connect(self._confirm)
         self.button_box.rejected.connect(self.reject)
 
+        # Form cuộn được để nút Lưu/Hủy luôn hiện trên màn hình nhỏ.
+        form_panel = QWidget()
+        form_panel.setLayout(form)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(form_panel)
+
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
+        layout.addWidget(scroll, 1)
         layout.addWidget(note)
         layout.addWidget(self.button_box)
+        fit_to_screen(self, 600, 680)
 
         self.provider_combo.currentIndexChanged.connect(self._profile_changed)
         if current is None:
@@ -165,6 +225,9 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
 
     def result_config(self) -> OcrRunConfig | None:
         return self._result_config
+
+    def layout_mode(self) -> str:
+        return normalize_layout_mode(self.layout_mode_combo.currentData())
 
     def _selected_profile(self) -> ApiProfile:
         profile = self.provider_combo.currentData()
@@ -191,6 +254,11 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
         self.model.clear()
         self.model.setEditText(profile.model)
         self.timeout_seconds.setValue(profile.timeout_seconds)
+        if (
+            profile.request_mode == "google_gemini"
+            and not self.fallback_models.toPlainText().strip()
+        ):
+            self.fallback_models.setPlainText("\n".join(DEFAULT_FALLBACK_MODELS))
 
     def _api_key_entries(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         keys: list[str] = []
@@ -237,6 +305,8 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
                 for value in current.api_keys
             )
         )
+        self.fallback_models.setPlainText("\n".join(current.fallback_models))
+        self.batch_size.setValue(current.batch_size)
         self.parallelism.setValue(current.parallelism)
         self.key_limit.setValue(current.key_limit)
         self.timeout_seconds.setValue(current.profile.timeout_seconds)
@@ -367,6 +437,8 @@ class OcrConfigDialog(BackgroundDispatchMixin, QDialog):
             disabled_api_keys=disabled_api_keys,
             parallelism=self.parallelism.value(),
             key_limit=self.key_limit.value(),
+            fallback_models=tuple(self.fallback_models.toPlainText().splitlines()),
+            batch_size=self.batch_size.value(),
         )
 
     def _import_settings(self) -> None:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import os
 import tempfile
 import unittest
@@ -14,24 +13,6 @@ from app.database.connection import Database  # noqa: E402
 from app.database.repositories import InvoiceRepository  # noqa: E402
 from app.services.image_service import ImageService  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
-
-
-class OcrArchitectureBoundaryTest(unittest.TestCase):
-    def test_production_runtime_does_not_import_ocr_lab(self) -> None:
-        app_root = Path(__file__).parents[1]
-        offenders: list[str] = []
-        for folder in ("database", "domain", "ocr", "services", "ui"):
-            for path in (app_root / folder).rglob("*.py"):
-                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-                for node in ast.walk(tree):
-                    module = ""
-                    if isinstance(node, ast.ImportFrom):
-                        module = node.module or ""
-                    elif isinstance(node, ast.Import):
-                        module = ",".join(alias.name for alias in node.names)
-                    if "app.ocr_lab" in module:
-                        offenders.append(str(path.relative_to(app_root)))
-        self.assertEqual([], offenders)
 
 
 class MainWindowOcrMenuTest(unittest.TestCase):

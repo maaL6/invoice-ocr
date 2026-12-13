@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,6 +24,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -39,6 +40,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -56,7 +58,13 @@ from app.database.repositories import InvoiceRepository
 from app.database.product_repository import ProductRepository
 from app.domain.invoice import Invoice, InvoiceImage, InvoiceImageOcrPayload, InvoiceItem
 from app.domain.product import Product
-from app.ocr.api_client import OcrApiClient, OcrRunResult
+from app.ocr.api_client import (
+    BatchImage,
+    OcrApiClient,
+    OcrRunResult,
+    is_key_rejected_error,
+    is_model_overloaded_error,
+)
 from app.ocr.models import (
     DEFAULT_TABLE_PROMPT,
     OcrTableResult,
@@ -64,6 +72,8 @@ from app.ocr.models import (
     mime_type_for_path,
     normalize_ocr_payload,
 )
+from app.ocr.bulk_scheduler import BulkEntry, BulkOcrScheduler, first_untried_pair
+from app.ocr.router import FailureKind, OcrModelRouter, classify_failure
 from app.ocr.settings import OcrRunConfig, OcrSettingsStore
 from app.services.image_service import (
     ImageService,
@@ -104,6 +114,12 @@ from app.ui.invoice_table import (
     RowFeedback,
 )
 from app.ui.ocr_config_dialog import OcrConfigDialog
+from app.ui.ui_settings import (
+    LAYOUT_COMPACT,
+    LAYOUT_FULL,
+    UiSettingsStore,
+)
+from app.ui.screen_fit import fit_to_screen
 from app.ui.history_dialog import HistoryDialog
 from app.ui.export_selection_dialog import ExportSelectionDialog
 from app.ui.product_catalog import ProductCatalogDialog
@@ -121,25 +137,21 @@ AUTO_MATCH_CONFIDENT_THRESHOLD = 90.0
 EMPTY_IMAGE_DATE = QDate(1900, 1, 1)
 
 
-@dataclass(frozen=True, slots=True)
-class _BatchOcrInput:
-    image: InvoiceImage
-    image_bytes: bytes
-    input_name: str
-    mime_type: str
+_BulkOcrQueueEntry = BulkEntry[InvoiceImage]
 
 
 @dataclass(frozen=True, slots=True)
-class _BatchOcrOutcome:
-    image: InvoiceImage
-    result: OcrRunResult | None = None
-    error: str = ""
+class _BulkGroupItem:
+    entry: _BulkOcrQueueEntry
+    prepared: PreparedOcrImage | None = None
+    image_error: str = ""
 
 
-@dataclass(slots=True)
-class _BulkOcrQueueEntry:
-    image: InvoiceImage
-    attempted_keys: set[str]
+@dataclass(frozen=True, slots=True)
+class _BulkGroupWorkResult:
+    items: tuple[_BulkGroupItem, ...] = ()
+    results: tuple[OcrRunResult, ...] = ()
+    api_error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +303,13 @@ class SidebarImageItemDelegate(QStyledItemDelegate):
         super().paint(painter, clean_option, index)
 
 
+# Số lần liên tiếp key gặp lỗi tạm thời trước khi bị bỏ qua trong lượt nhận diện.
+BULK_KEY_STRIKE_LIMIT = 2
+# Số lần thử tối đa cho một ảnh khi lỗi tạm thời (timeout, 5xx, mất mạng).
+SINGLE_TRANSIENT_ATTEMPTS = 3
+NARROW_WINDOW_WIDTH = 1180  # dưới mức này: giao diện thu gọn cho màn hình nhỏ
+
+
 class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow):
     def __init__(
         self,
@@ -309,6 +328,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.ocr_settings_store = OcrSettingsStore(
             self.data_dir / "ocr_settings.json"
         )
+        self.ui_settings_store = UiSettingsStore(self.data_dir / "ui_settings.json")
+        self._layout_mode = self.ui_settings_store.load_layout_mode()
         # Một profile production với pool API key lưu trong JSON của ứng dụng.
         loaded_ocr_config = self.ocr_settings_store.load()
         self._ocr_config = (
@@ -327,18 +348,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._ocr_image_id: str | None = None
         self._ocr_running_image_ids: set[str] = set()
         self._bulk_ocr_id: str | None = None
-        self._bulk_ocr_queue: deque[_BulkOcrQueueEntry] = deque()
-        self._bulk_ocr_keys: tuple[str, ...] = ()
-        self._bulk_ocr_reserve_keys: deque[str] = deque()
-        self._bulk_ocr_busy_keys: set[str] = set()
-        self._bulk_ocr_disabled_keys: set[str] = set()
+        # Bộ lập lịch (hàng đợi, key, model) của lượt nhận diện hàng loạt gần nhất.
+        self._bulk: BulkOcrScheduler[InvoiceImage] | None = None
         self._bulk_ocr_total = 0
         self._bulk_ocr_done = 0
         self._bulk_ocr_success = 0
         self._bulk_ocr_reused = 0
         self._bulk_ocr_errors: list[str] = []
-        self._bulk_ocr_parallelism = 1
-        self._bulk_ocr_key_cursor = 0
+        self._ocr_router: OcrModelRouter | None = None
         self._confirmed_ocr_images: set[str] = set()
         self._unconfirmed_ocr_images: set[str] = set()
         # Cửa sổ đang đóng: _drop_background_results bỏ mọi callback nền muộn.
@@ -364,8 +381,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._syncing_image_metadata = False
 
         self.setWindowTitle("Phần Mềm Xuất Kho")
-        self.setMinimumSize(1200, 680)
-        self.resize(1600, 880)
+        # Không đặt minimum cứng: giới hạn cũ 1200×680 lớn hơn cả màn hình laptop
+        # nhỏ hoặc màn bật scale 125–150%. Layout tự giữ kích thước tối thiểu thật.
+        fit_to_screen(self, 1600, 880)
         self.setAcceptDrops(True)
 
         self.invoice_combo = QComboBox()
@@ -412,9 +430,21 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.remove_image_button = QPushButton("Xóa ảnh")
         self.remove_image_button.setObjectName("subtleButton")
         self.remove_image_button.clicked.connect(self._delete_selected_image)
-        self.sort_images_button = QPushButton("Sắp xếp theo tên")
+        self.sort_images_button = QPushButton("Sắp xếp ảnh")
         self.sort_images_button.setObjectName("subtleButton")
-        self.sort_images_button.clicked.connect(self._sort_images_by_name)
+        self.sort_images_button.setToolTip("Sắp xếp danh sách ảnh theo tên hoặc theo ngày")
+        sort_menu = QMenu(self.sort_images_button)
+        self.sort_by_name_action = sort_menu.addAction("Theo tên")
+        self.sort_by_name_action.triggered.connect(self._sort_images_by_name)
+        self.sort_by_date_asc_action = sort_menu.addAction("Theo ngày (cũ → mới)")
+        self.sort_by_date_asc_action.triggered.connect(
+            lambda: self._sort_images_by_date(descending=False)
+        )
+        self.sort_by_date_desc_action = sort_menu.addAction("Theo ngày (mới → cũ)")
+        self.sort_by_date_desc_action.triggered.connect(
+            lambda: self._sort_images_by_date(descending=True)
+        )
+        self.sort_images_button.setMenu(sort_menu)
         self.image_date_input = QDateEdit()
         self.image_date_input.setCalendarPopup(True)
         self.image_date_input.setDisplayFormat("dd/MM/yyyy")
@@ -463,6 +493,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self.invoice_info = InvoiceEditor()
         self.invoice_info.changed.connect(self._mark_dirty)
         self.editor = InvoiceTableEditor(self.product_repository)
+        self.editor.set_layout_mode(self._layout_mode)
         self.editor.changed.connect(self._mark_dirty)
         self.editor.changed.connect(self._invalidate_active_confirmation)
         self.editor.changed.connect(self._schedule_review_refresh)
@@ -1433,13 +1464,35 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             for part in re.split(r"(\d+)", name)
         )
 
+    @staticmethod
+    def _image_date_value(item: QListWidgetItem) -> datetime | None:
+        image = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(image, InvoiceImage):
+            return None
+        return parse_document_date(image.document_date)
+
     def _sort_images_by_name(self) -> None:
+        self._sort_image_items(self._image_name_sort_key, "Đã sắp xếp ảnh theo tên")
+
+    def _sort_images_by_date(self, *, descending: bool = False) -> None:
+        # Ảnh chưa có ngày luôn nằm cuối danh sách; cùng ngày thì xếp theo tên.
+        def key(item: QListWidgetItem) -> tuple[object, ...]:
+            date = self._image_date_value(item)
+            if date is None:
+                return (1, 0, self._image_name_sort_key(item))
+            ordinal = date.toordinal()
+            return (0, -ordinal if descending else ordinal, self._image_name_sort_key(item))
+
+        label = "mới → cũ" if descending else "cũ → mới"
+        self._sort_image_items(key, f"Đã sắp xếp ảnh theo ngày ({label})")
+
+    def _sort_image_items(self, key, message: str) -> None:
         if self._ocr_pending or self.image_list.count() < 2:
             return
         self._persist_active_image_items()
         selected = self.image_list.currentItem()
         items = [self.image_list.takeItem(0) for _ in range(self.image_list.count())]
-        items.sort(key=self._image_name_sort_key)
+        items.sort(key=key)
         self.image_list.blockSignals(True)
         try:
             for item in items:
@@ -1449,7 +1502,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         finally:
             self.image_list.blockSignals(False)
         self._persist_image_order()
-        self.statusBar().showMessage("Đã sắp xếp ảnh theo tên", 3000)
+        self.statusBar().showMessage(message, 3000)
 
     def _create_invoice(self) -> None:
         self._cache_current_workspace()
@@ -2211,10 +2264,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         dialog = OcrConfigDialog(
             OcrApiClient(),
             current=self._ocr_config,
+            layout_mode=self._layout_mode,
             parent=self,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return False
+        self._set_layout_mode(dialog.layout_mode())
         config = dialog.result_config()
         if config is None:
             return False
@@ -2455,207 +2510,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 return
         self._run_ocr(image, config)
 
-    def _run_ocr_batch(
-        self,
-        pending: list[_BatchOcrInput],
-        config: OcrRunConfig,
-        protected_image_ids: set[str] | None = None,
-    ) -> None:
-        protected = set(protected_image_ids or ())
-        for entry in pending:
-            self._update_image_ocr_state(entry.image.id, "processing")
-        self._set_ocr_running(True)
-        self.statusBar().showMessage(f"Đang OCR tuần tự {len(pending)} ảnh…")
-        profile = config.profile
-        api_key = config.api_key
-
-        def work() -> object:
-            outcomes: list[_BatchOcrOutcome] = []
-            client = OcrApiClient()
-            for entry in pending:
-                try:
-                    result = client.run(
-                        profile,
-                        entry.image_bytes,
-                        api_key=api_key,
-                        filename=entry.input_name,
-                        mime_type=entry.mime_type,
-                        prompt=profile.prompt_text,
-                    )
-                    outcomes.append(_BatchOcrOutcome(entry.image, result=result))
-                except Exception as error:
-                    outcomes.append(_BatchOcrOutcome(entry.image, error=str(error)))
-            return outcomes
-
-        def succeeded(value: object) -> None:
-            self._set_ocr_running(False)
-            outcomes = value if isinstance(value, list) else []
-            completed = failed_count = skipped_deleted = recognized_rows = 0
-            completed_invoice_ids: set[str] = set()
-            for outcome in outcomes:
-                if not isinstance(outcome, _BatchOcrOutcome):
-                    continue
-                current_image = self.repository.get_image(outcome.image.id)
-                if current_image is None:
-                    skipped_deleted += 1
-                    continue
-                if current_image.edit_version != outcome.image.edit_version:
-                    self._update_image_ocr_state(
-                        current_image.id,
-                        "pending",
-                        message="Ảnh đã thay đổi trong lúc OCR; hãy nhận dạng lại.",
-                    )
-                    continue
-                if outcome.result is None:
-                    failed_count += 1
-                    self._update_image_ocr_state(
-                        current_image.id,
-                        "error",
-                        message=(outcome.error.strip() or "Lỗi OCR không xác định")[:OCR_MESSAGE_LIMIT],
-                    )
-                    continue
-                result = outcome.result
-                self.repository.save_image_ocr_payload(
-                    current_image.id,
-                    original_json=result.canonical.to_json(),
-                    raw_response=result.exchange.raw_response,
-                    source_edit_version=current_image.edit_version,
-                )
-                current_image = self._apply_ocr_image_metadata(
-                    current_image, result.canonical
-                )
-                if result.canonical.status == "error" or not result.canonical.rows:
-                    failed_count += 1
-                    message = "; ".join(result.canonical.warnings) or "OCR không có dòng dữ liệu."
-                    self._update_image_ocr_state(
-                        current_image.id, "error", message=message[:OCR_MESSAGE_LIMIT]
-                    )
-                    continue
-                if current_image.id in protected:
-                    self._update_image_ocr_state(
-                        current_image.id,
-                        "review",
-                        confidence=_mean_ocr_confidence(result.canonical.rows),
-                        message="Kết quả OCR đã lưu; bảng nhập tay được giữ nguyên.",
-                    )
-                else:
-                    self._persist_ocr_table_result(current_image, result.canonical)
-                completed += 1
-                completed_invoice_ids.add(current_image.invoice_id)
-                recognized_rows += len(result.canonical.rows)
-            if (
-                self._selected_image is None
-                or self._selected_image.id not in protected
-            ):
-                self._reload_selected_image_items()
-            if (
-                completed
-                and self.current_invoice is not None
-                and self.current_invoice.id in completed_invoice_ids
-            ):
-                self._mark_dirty()
-            self._schedule_review_refresh()
-            if failed_count:
-                QMessageBox.warning(
-                    self,
-                    "Một số ảnh OCR chưa thành công",
-                    f"{failed_count}/{len(pending)} ảnh gặp lỗi. "
-                    "Chi tiết đã được lưu tại từng ảnh để bạn kiểm tra và chạy lại.",
-                )
-            if skipped_deleted:
-                status_message = (
-                    f"Đã bỏ qua kết quả OCR của {skipped_deleted} ảnh đã bị xóa"
-                )
-            else:
-                status_message = (
-                    f"Đã OCR và lưu {completed}/{len(pending)} ảnh"
-                    f" • {recognized_rows} dòng"
-                )
-                if failed_count:
-                    status_message += f" • {failed_count} ảnh lỗi"
-                if (
-                    self.current_invoice is None
-                    or any(
-                        invoice_id != self.current_invoice.id
-                        for invoice_id in completed_invoice_ids
-                    )
-                ):
-                    status_message += " • mở lại hồ sơ để xem kết quả"
-            self.statusBar().showMessage(status_message, 7000)
-
-        def failed(message: str) -> None:
-            self._set_ocr_running(False)
-            for entry in pending:
-                current = self.repository.get_image(entry.image.id)
-                if current is not None and current.ocr_status == "processing":
-                    self._update_image_ocr_state(
-                        current.id, "error", message=message[:OCR_MESSAGE_LIMIT]
-                    )
-            QMessageBox.warning(self, "Không thể nhận dạng OCR", message)
-
-        self._start_background(work, succeeded, failed)
-
-    def _persist_ocr_table_result(
-        self, image: InvoiceImage, result: OcrTableResult
-    ) -> list[InvoiceItem]:
-        prepared, _matched_count = self._matched_ocr_rows(result)
-        items: list[InvoiceItem] = []
-        for line_number, values in enumerate(prepared, start=1):
-            quantity_text = str(
-                values.get("actual_quantity") or values.get("requested_quantity") or ""
-            ).strip()
-            price_text = str(values.get("unit_price") or "").strip()
-            amount_text = str(values.get("amount") or "").strip()
-            quantity = parse_decimal(quantity_text)
-            price = parse_decimal(price_text)
-            if quantity is not None and price is not None:
-                amount_text = format(quantity * price, "f")
-                if "." in amount_text:
-                    amount_text = amount_text.rstrip("0").rstrip(".")
-            items.append(
-                InvoiceItem(
-                    id="",
-                    invoice_id=image.invoice_id,
-                    image_id=image.id,
-                    line_number=line_number,
-                    description=str(values.get("description") or "").strip(),
-                    product_code=str(values.get("product_code") or "").strip(),
-                    unit=str(values.get("unit") or "").strip(),
-                    requested_quantity=str(values.get("requested_quantity") or "").strip(),
-                    actual_quantity=str(values.get("actual_quantity") or "").strip(),
-                    unit_price=price_text,
-                    amount=amount_text,
-                    notes="",
-                    product_id=str(values.get("product_id") or "") or None,
-                    ocr_source_text=str(values.get("ocr_source_text") or "").strip(),
-                )
-            )
-        saved = self.repository.replace_items(image.invoice_id, items, image_id=image.id)
-        self._update_image_ocr_state(
-            image.id,
-            "review",
-            confidence=_mean_ocr_confidence(result.rows),
-            message="",
-        )
-        return saved
-
-    def _reload_selected_image_items(self) -> None:
-        if self.current_invoice is None or self._selected_image is None:
-            return
-        self._active_image_id = self._selected_image.id
-        self.editor.set_invoice_items(
-            self.current_invoice.id,
-            self.repository.list_items(
-                self.current_invoice.id, image_id=self._selected_image.id
-            ),
-            image_id=self._selected_image.id,
-            confirmed=(
-                self._selected_image.ocr_status == "confirmed"
-                and self._selected_image.id not in self._unconfirmed_ocr_images
-            ),
-        )
-        self._persisted_table_revision = self.editor.model.revision
-
     def _request_all_ocr(self) -> None:
         """Nhận diện song song các ảnh chưa có payload hợp lệ của hồ sơ hiện tại."""
         invoice = self.current_invoice
@@ -2694,13 +2548,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return
 
         self._bulk_ocr_id = str(uuid4())
-        self._bulk_ocr_queue = deque()
         available_keys = config.active_api_keys
         initial_key_count = min(config.key_limit, len(available_keys))
-        self._bulk_ocr_keys = available_keys[:initial_key_count]
-        self._bulk_ocr_reserve_keys = deque(available_keys[initial_key_count:])
-        self._bulk_ocr_busy_keys.clear()
-        self._bulk_ocr_disabled_keys.clear()
+        self._bulk = BulkOcrScheduler(
+            self._ocr_model_router(),
+            keys=available_keys[:initial_key_count],
+            reserve_keys=available_keys[initial_key_count:],
+            batch_size=config.effective_batch_size,
+        )
         # Chỉ đếm các ảnh thực sự cần gọi API. Ảnh có payload còn hợp lệ được
         # dùng lại bên dưới và hiển thị bằng bộ đếm riêng, tránh tạo cảm giác
         # chúng đang được nhận diện lại.
@@ -2709,7 +2564,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         self._bulk_ocr_success = 0
         self._bulk_ocr_reused = 0
         self._bulk_ocr_errors = []
-        self._bulk_ocr_key_cursor = 0
         self._set_ocr_running(True)
         self._set_bulk_ocr_controls_locked(True)
 
@@ -2729,14 +2583,17 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                     )
                     self._bulk_ocr_reused += 1
                     continue
-            self._bulk_ocr_queue.append(_BulkOcrQueueEntry(image, set()))
+            self._bulk.add(image)
 
-        self._bulk_ocr_total = len(self._bulk_ocr_queue)
-        self._bulk_ocr_parallelism = min(
-            config.parallelism,
-            config.key_limit,
-            len(available_keys),
-            self._bulk_ocr_total,
+        self._bulk_ocr_total = len(self._bulk.queue)
+        self._bulk.parallelism = max(
+            1,
+            min(
+                config.parallelism,
+                config.key_limit,
+                len(available_keys),
+                self._bulk.group_count(),
+            ),
         )
         self._update_bulk_ocr_progress()
         self._pump_bulk_ocr()
@@ -2759,41 +2616,12 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         ):
             action.setEnabled(enabled)
 
-    def _next_bulk_ocr_key(self, attempted_keys: set[str]) -> str | None:
-        if not self._bulk_ocr_keys:
-            return None
-        for _index in range(len(self._bulk_ocr_keys)):
-            key = self._bulk_ocr_keys[
-                self._bulk_ocr_key_cursor % len(self._bulk_ocr_keys)
-            ]
-            self._bulk_ocr_key_cursor += 1
-            if (
-                key not in self._bulk_ocr_busy_keys
-                and key not in self._bulk_ocr_disabled_keys
-                and key not in attempted_keys
-            ):
-                return key
-        return None
-
-    def _next_bulk_ocr_assignment(
-        self,
-    ) -> tuple[_BulkOcrQueueEntry, str] | None:
-        for _index in range(len(self._bulk_ocr_queue)):
-            entry = self._bulk_ocr_queue.popleft()
-            api_key = self._next_bulk_ocr_key(entry.attempted_keys)
-            if api_key is not None:
-                entry.attempted_keys.add(api_key)
-                return entry, api_key
-            self._bulk_ocr_queue.append(entry)
-        return None
-
-    def _promote_bulk_ocr_reserve_key(self) -> None:
-        while self._bulk_ocr_reserve_keys:
-            key = self._bulk_ocr_reserve_keys.popleft()
-            if key in self._bulk_ocr_disabled_keys:
-                continue
-            self._bulk_ocr_keys = (*self._bulk_ocr_keys, key)
-            return
+    def _ocr_model_router(self) -> OcrModelRouter:
+        config = self._ocr_config
+        chain = config.model_chain if config is not None else ()
+        if self._ocr_router is None or self._ocr_router.models != chain:
+            self._ocr_router = OcrModelRouter(chain)
+        return self._ocr_router
 
     def _persist_disabled_ocr_key(self, api_key: str) -> str:
         config = self._ocr_config
@@ -2807,152 +2635,205 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             return f"Không thể lưu trạng thái key lỗi: {error}"
         return ""
 
-    def _disable_bulk_ocr_key(self, api_key: str, _message: str) -> None:
-        if api_key in self._bulk_ocr_disabled_keys:
-            return
-        self._bulk_ocr_disabled_keys.add(api_key)
-        self._promote_bulk_ocr_reserve_key()
-        save_error = self._persist_disabled_ocr_key(api_key)
-        if save_error:
-            self._bulk_ocr_errors.append(save_error)
+    def _overload_hint(self) -> str:
+        config = self._ocr_config
+        model = config.profile.model.strip() if config is not None else ""
+        name = f"“{model}”" if model else "đang chọn"
+        return (
+            f"Model {name} đang quá tải hoặc tạm hết hạn mức. API key vẫn dùng "
+            "được và không bị loại. Hãy mở Cài đặt để đổi sang model khác, "
+            "hoặc thử lại sau ít phút."
+        )
+
+    def _with_overload_hint(self, message: str) -> str:
+        if not is_model_overloaded_error(message):
+            return message
+        return f"{self._overload_hint()}\n\n{message}"
+
+    def _persist_rejected_ocr_key(self, api_key: str, message: str) -> str:
+        """Ghi key lỗi vào cấu hình chỉ khi API từ chối chính key đó."""
+        if not is_key_rejected_error(message):
+            return ""
+        return self._persist_disabled_ocr_key(api_key)
 
     def _finalize_bulk_ocr_error(
         self, entry: _BulkOcrQueueEntry, message: str
     ) -> None:
         summary = message.strip()[:OCR_MESSAGE_LIMIT] or "Lỗi không xác định."
-        self._update_image_ocr_state(entry.image.id, "error", message=summary)
-        self._bulk_ocr_errors.append(f"{entry.image.original_name}: {summary}")
+        self._update_image_ocr_state(entry.item.id, "error", message=summary)
+        self._bulk_ocr_errors.append(f"{entry.item.original_name}: {summary}")
         self._bulk_ocr_done += 1
-        self._ocr_running_image_ids.discard(entry.image.id)
-
-    def _can_retry_bulk_ocr_entry(self, entry: _BulkOcrQueueEntry) -> bool:
-        return any(
-            key not in self._bulk_ocr_disabled_keys
-            and key not in entry.attempted_keys
-            for key in self._bulk_ocr_keys
-        )
+        self._ocr_running_image_ids.discard(entry.item.id)
 
     def _pump_bulk_ocr(self) -> None:
-        if self._bulk_ocr_id is None or self._closing:
+        scheduler = self._bulk
+        if self._bulk_ocr_id is None or self._closing or scheduler is None:
             return
-        while (
-            self._bulk_ocr_queue
-            and len(self._bulk_ocr_busy_keys) < self._bulk_ocr_parallelism
-        ):
-            assignment = self._next_bulk_ocr_assignment()
+        while scheduler.can_start():
+            assignment = scheduler.next_assignment()
             if assignment is None:
                 break
-            entry, api_key = assignment
-            self._start_bulk_ocr_job(entry, api_key, self._bulk_ocr_id)
+            self._start_bulk_ocr_job(
+                assignment.entries,
+                assignment.api_key,
+                assignment.model,
+                self._bulk_ocr_id,
+            )
 
-        if self._bulk_ocr_queue and not self._bulk_ocr_busy_keys:
-            while self._bulk_ocr_queue:
-                entry = self._bulk_ocr_queue.popleft()
-                self._finalize_bulk_ocr_error(
-                    entry,
-                    "Không còn API key chưa thử và khả dụng cho ảnh này.",
-                )
+        for entry in scheduler.take_unassignable():
+            self._finalize_bulk_ocr_error(
+                entry,
+                "Không còn API key hoặc model chưa thử và khả dụng cho ảnh này.",
+            )
 
-        if not self._bulk_ocr_queue and not self._bulk_ocr_busy_keys:
+        if scheduler.is_idle():
             self._finish_bulk_ocr()
 
     def _start_bulk_ocr_job(
-        self, entry: _BulkOcrQueueEntry, api_key: str, batch_id: str
+        self,
+        group: list[_BulkOcrQueueEntry],
+        api_key: str,
+        model: str,
+        batch_id: str,
     ) -> None:
-        profile = self._ocr_config.profile if self._ocr_config is not None else None
-        if profile is None:
+        config = self._ocr_config
+        if config is None:
             return
-        image = entry.image
-        self._bulk_ocr_busy_keys.add(api_key)
-        self._ocr_running_image_ids.add(image.id)
-        self._update_image_ocr_state(image.id, "processing")
+        profile = replace(config.profile, model=model) if model else config.profile
+        for entry in group:
+            self._ocr_running_image_ids.add(entry.item.id)
+            self._update_image_ocr_state(entry.item.id, "processing")
         self._sync_ocr_image_edit_lock()
 
         def work() -> object:
+            items: list[_BulkGroupItem] = []
+            payloads: list[tuple[str, bytes]] = []
+            for entry in group:
+                try:
+                    prepared = self.image_service.prepare_ocr_input(entry.item)
+                    image_bytes = prepared.path.read_bytes()
+                except Exception as error:
+                    items.append(_BulkGroupItem(entry, image_error=str(error)))
+                    continue
+                items.append(_BulkGroupItem(entry, prepared=prepared))
+                payloads.append((prepared.path.name, image_bytes))
+            if not payloads:
+                return _BulkGroupWorkResult(items=tuple(items))
             try:
-                prepared = self.image_service.prepare_ocr_input(image)
-                image_bytes = prepared.path.read_bytes()
+                client = OcrApiClient()
+                if len(payloads) == 1:
+                    name, image_bytes = payloads[0]
+                    results: tuple[OcrRunResult, ...] = (
+                        client.run(
+                            profile,
+                            image_bytes,
+                            api_key=api_key,
+                            filename=name,
+                            mime_type="image/jpeg",
+                            prompt=profile.prompt_text,
+                        ),
+                    )
+                else:
+                    results = tuple(
+                        client.run_batch(
+                            profile,
+                            [BatchImage(name, data) for name, data in payloads],
+                            api_key=api_key,
+                            prompt=profile.prompt_text,
+                        )
+                    )
             except Exception as error:
-                return _BulkOcrWorkResult(image_error=str(error))
-            try:
-                result = OcrApiClient().run(
-                    profile,
-                    image_bytes,
-                    api_key=api_key,
-                    filename=prepared.path.name,
-                    mime_type="image/jpeg",
-                    prompt=profile.prompt_text,
-                )
-            except Exception as error:
-                return _BulkOcrWorkResult(api_error=str(error))
-            return _BulkOcrWorkResult(prepared=prepared, result=result)
+                return _BulkGroupWorkResult(items=tuple(items), api_error=str(error))
+            return _BulkGroupWorkResult(items=tuple(items), results=results)
 
         def succeeded(result: object) -> None:
             if batch_id != self._bulk_ocr_id:
                 return
-            if not isinstance(result, _BulkOcrWorkResult):
-                self._disable_bulk_ocr_key(api_key, "Kết quả API không hợp lệ")
-                self._complete_bulk_ocr_job(
-                    entry, api_key, retry_message="Kết quả API không hợp lệ."
+            if not isinstance(result, _BulkGroupWorkResult):
+                self._fail_bulk_ocr_group(
+                    [entry for entry in group], api_key, model, "Kết quả API không hợp lệ."
                 )
                 return
-            if result.image_error:
-                self._complete_bulk_ocr_job(
-                    entry, api_key, final_error=result.image_error
+            for item in result.items:
+                if item.image_error:
+                    self._settle_bulk_ocr_entry(item.entry, final_error=item.image_error)
+            sendable = [item for item in result.items if item.prepared is not None]
+            if result.api_error or len(result.results) != len(sendable):
+                self._fail_bulk_ocr_group(
+                    [item.entry for item in sendable],
+                    api_key,
+                    model,
+                    result.api_error or "Kết quả API không hợp lệ.",
                 )
                 return
-            if result.api_error:
-                self._disable_bulk_ocr_key(api_key, result.api_error)
-                self._complete_bulk_ocr_job(
-                    entry, api_key, retry_message=result.api_error
-                )
-                return
-            if not isinstance(result.prepared, PreparedOcrImage) or not isinstance(
-                result.result, OcrRunResult
-            ):
-                self._disable_bulk_ocr_key(api_key, "Kết quả API không hợp lệ")
-                self._complete_bulk_ocr_job(
-                    entry, api_key, retry_message="Kết quả API không hợp lệ."
-                )
-                return
-            try:
-                success = self._store_bulk_ocr_result(
-                    image, result.prepared, result.result
-                )
-            except Exception as error:
-                self._complete_bulk_ocr_job(
-                    entry, api_key, final_error=str(error)
-                )
-                return
-            if success:
-                self._complete_bulk_ocr_job(entry, api_key, success=True)
-                return
-            current = self.repository.get_image(image.id)
-            detail = (
-                current.ocr_message
-                if current is not None and current.ocr_message
-                else "Kết quả OCR chưa dùng được"
+            router = self._ocr_model_router()
+            if sendable:
+                if self._bulk is not None:
+                    self._bulk.record_success(model, api_key)
+                else:
+                    router.report_success(model)
+            note = (
+                f" • model dự phòng {model}" if router.is_fallback(model) else ""
             )
-            self._complete_bulk_ocr_job(
-                entry, api_key, retry_message=detail
-            )
+            for item, ocr_result in zip(sendable, result.results):
+                assert item.prepared is not None
+                try:
+                    success = self._store_bulk_ocr_result(
+                        item.entry.item, item.prepared, ocr_result, model_note=note
+                    )
+                except Exception as error:
+                    self._settle_bulk_ocr_entry(item.entry, final_error=str(error))
+                    continue
+                if success:
+                    self._settle_bulk_ocr_entry(item.entry, success=True)
+                    continue
+                current = self.repository.get_image(item.entry.item.id)
+                detail = (
+                    current.ocr_message
+                    if current is not None and current.ocr_message
+                    else "Kết quả OCR chưa dùng được"
+                )
+                self._settle_bulk_ocr_entry(item.entry, retry_message=detail)
+            self._release_bulk_ocr_key(api_key)
 
         def failed(message: str) -> None:
             if batch_id != self._bulk_ocr_id:
                 return
             summary = message.strip()[:OCR_MESSAGE_LIMIT] or "Lỗi không xác định."
-            self._disable_bulk_ocr_key(api_key, summary)
-            self._complete_bulk_ocr_job(
-                entry, api_key, retry_message=summary
-            )
+            self._fail_bulk_ocr_group(list(group), api_key, model, summary)
 
         self._start_background(work, succeeded, failed)
+
+    def _fail_bulk_ocr_group(
+        self,
+        entries: list[_BulkOcrQueueEntry],
+        api_key: str,
+        model: str,
+        message: str,
+    ) -> None:
+        """Cả nhóm lỗi: bộ lập lịch quyết định cách xử lý, ở đây chỉ áp dụng."""
+        scheduler = self._bulk
+        if scheduler is None:
+            return
+        failure = scheduler.record_failure(entries, api_key, model, message)
+        if failure.reject_key:
+            save_error = self._persist_disabled_ocr_key(api_key)
+            if save_error:
+                self._bulk_ocr_errors.append(save_error)
+        for entry in entries:
+            if failure.final:
+                self._settle_bulk_ocr_entry(entry, final_error=message)
+            else:
+                self._settle_bulk_ocr_entry(entry, retry_message=message)
+        self._release_bulk_ocr_key(api_key)
 
     def _store_bulk_ocr_result(
         self,
         source_image: InvoiceImage,
         prepared: PreparedOcrImage,
         ocr_result: OcrRunResult,
+        *,
+        model_note: str = "",
     ) -> bool:
         current = self.repository.get_image(source_image.id)
         if current is None:
@@ -2970,7 +2851,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             source_edit_version=current.edit_version,
             source_ocr_input_fingerprint=current.ocr_input_fingerprint,
         )
-        return self._apply_bulk_canonical_result(current, ocr_result.canonical)
+        return self._apply_bulk_canonical_result(
+            current, ocr_result.canonical, model_note=model_note
+        )
 
     def _apply_bulk_canonical_result(
         self,
@@ -2978,6 +2861,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         result: OcrTableResult,
         *,
         preserve_confirmed: bool = False,
+        model_note: str = "",
     ) -> bool:
         image = self._apply_ocr_image_metadata(image, result)
         if result.status == "error" or not result.rows:
@@ -3002,6 +2886,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             else "review"
         )
         message = f"OCR {len(result.rows)} dòng • tự khớp {matched_count} sản phẩm"
+        message += model_note
         if not applied:
             message += " • giữ nguyên dữ liệu bảng đã có"
         self._update_image_ocr_state(
@@ -3043,65 +2928,74 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             self._schedule_review_refresh()
         return True
 
-    def _complete_bulk_ocr_job(
+    def _settle_bulk_ocr_entry(
         self,
         entry: _BulkOcrQueueEntry,
-        api_key: str,
         *,
         success: bool = False,
         retry_message: str = "",
         final_error: str = "",
     ) -> None:
-        self._bulk_ocr_busy_keys.discard(api_key)
-        image = entry.image
+        image = entry.item
+        scheduler = self._bulk
         if success:
             self._bulk_ocr_done += 1
             self._bulk_ocr_success += 1
             self._ocr_running_image_ids.discard(image.id)
         elif final_error:
             self._finalize_bulk_ocr_error(entry, final_error)
-        elif self._can_retry_bulk_ocr_entry(entry):
+        elif scheduler is not None and scheduler.can_retry(entry):
             self._update_image_ocr_state(
                 image.id,
                 "processing",
-                message="Đang thử lại bằng API key khác.",
+                message="Đang thử lại bằng API key hoặc model khác.",
             )
-            self._bulk_ocr_queue.append(entry)
+            scheduler.requeue(entry)
         else:
             self._finalize_bulk_ocr_error(
                 entry,
                 retry_message or "Không còn API key khả dụng để thử lại ảnh này.",
             )
+
+    def _release_bulk_ocr_key(self, api_key: str) -> None:
+        if self._bulk is not None:
+            self._bulk.release(api_key)
         self._sync_ocr_image_edit_lock()
         self._update_bulk_ocr_progress()
         self._pump_bulk_ocr()
 
     def _update_bulk_ocr_progress(self) -> None:
+        scheduler = self._bulk
+        if scheduler is None:
+            return
         self.image_viewer.set_ocr_all_progress(
             self._bulk_ocr_done, self._bulk_ocr_total
         )
-        running = len(self._bulk_ocr_busy_keys)
+        running = len(scheduler.busy)
         errors = len(self._bulk_ocr_errors)
-        active_keys = sum(
-            key not in self._bulk_ocr_disabled_keys for key in self._bulk_ocr_keys
-        )
         self.statusBar().showMessage(
             f"Đã nhận diện {self._bulk_ocr_done}/{self._bulk_ocr_total} ảnh"
             f" • dùng lại {self._bulk_ocr_reused} • đang chạy {running}"
-            f" • key hoạt động {active_keys}"
-            f" • key loại {len(self._bulk_ocr_disabled_keys)} • lỗi {errors}"
+            f" • key hoạt động {len(scheduler.active_keys)}"
+            f" • key loại {len(scheduler.disabled)} • lỗi {errors}"
+            + self._fallback_model_status()
         )
+
+    def _fallback_model_status(self) -> str:
+        router = self._ocr_model_router()
+        current = router.current_model()
+        return f" • model dự phòng {current}" if router.is_fallback(current) else ""
 
     def _finish_bulk_ocr(self) -> None:
         total = self._bulk_ocr_total
         success = self._bulk_ocr_success
         reused = self._bulk_ocr_reused
-        errors = len(self._bulk_ocr_errors)
-        disabled_keys = len(self._bulk_ocr_disabled_keys)
+        error_messages = list(self._bulk_ocr_errors)
+        errors = len(error_messages)
+        disabled_keys = len(self._bulk.disabled) if self._bulk is not None else 0
         self._bulk_ocr_id = None
-        self._bulk_ocr_queue.clear()
-        self._bulk_ocr_reserve_keys.clear()
-        self._bulk_ocr_busy_keys.clear()
+        if self._bulk is not None:
+            self._bulk.clear()
         self._ocr_running_image_ids.clear()
         self._set_ocr_running(False)
         self._set_bulk_ocr_controls_locked(False)
@@ -3111,27 +3005,36 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
             f" • dùng lại {reused} • key loại {disabled_keys} • lỗi {errors}",
             8000,
         )
+        if any(is_model_overloaded_error(item) for item in error_messages):
+            QMessageBox.warning(
+                self,
+                "Model đang quá tải",
+                f"{self._overload_hint()}\n\nCó {errors} ảnh chưa nhận diện được; "
+                "sau khi đổi model, bấm “Tất cả” để chạy lại các ảnh đó.",
+            )
 
     def _run_ocr(
         self,
         image: InvoiceImage,
         config: OcrRunConfig,
-        attempted_keys: set[str] | None = None,
+        attempted_pairs: set[tuple[str, str]] | None = None,
     ) -> None:
         """Gửi ảnh lên API OCR ở luồng nền; capture image/invoice tại thời điểm bấm."""
         invoice_id = image.invoice_id
         source_edit_version = image.edit_version
-        profile = config.profile
-        attempted = set(attempted_keys or ())
-        api_key = next(
-            (key for key in config.active_api_keys if key not in attempted), ""
+        attempted = set(attempted_pairs or ())
+        router = self._ocr_model_router()
+        choice = first_untried_pair(
+            router.available_models(), config.active_api_keys, attempted
         )
-        if not api_key:
-            message = "Không còn API key khả dụng để nhận diện ảnh này."
+        if choice is None:
+            message = "Không còn API key hoặc model khả dụng để nhận diện ảnh này."
             self._update_image_ocr_state(image.id, "error", message=message)
             QMessageBox.warning(self, "Không thể nhận diện", message)
             return
-        attempted.add(api_key)
+        model, api_key = choice
+        profile = replace(config.profile, model=model) if model else config.profile
+        attempted.add(choice)
         self._set_ocr_running(True, image.id)
         self._update_image_ocr_state(image.id, "processing")
         self.statusBar().showMessage(
@@ -3183,7 +3086,6 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 return
             if not isinstance(result, _BulkOcrWorkResult):
                 message = "Kết quả API không hợp lệ."
-                self._persist_disabled_ocr_key(api_key)
                 if self._retry_single_ocr(current_image, attempted, message):
                     return
                 self._update_image_ocr_state(image.id, "error", message=message)
@@ -3196,7 +3098,7 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 return
             if result.api_error:
                 message = result.api_error[:OCR_MESSAGE_LIMIT] or "Lỗi API không xác định."
-                save_error = self._persist_disabled_ocr_key(api_key)
+                save_error = self._record_single_ocr_failure(api_key, model, message)
                 if self._retry_single_ocr(current_image, attempted, message):
                     return
                 if save_error:
@@ -3204,13 +3106,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 self._update_image_ocr_state(
                     image.id, "error", message=message[:OCR_MESSAGE_LIMIT]
                 )
-                QMessageBox.warning(self, "Không thể nhận diện", message)
+                QMessageBox.warning(
+                    self, "Không thể nhận diện", self._with_overload_hint(message)
+                )
                 return
             if not isinstance(result.prepared, PreparedOcrImage) or not isinstance(
                 result.result, OcrRunResult
             ):
                 message = "Kết quả API không hợp lệ."
-                self._persist_disabled_ocr_key(api_key)
                 if self._retry_single_ocr(current_image, attempted, message):
                     return
                 self._update_image_ocr_state(image.id, "error", message=message)
@@ -3234,7 +3137,14 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 )
                 if self._retry_single_ocr(current_image, attempted, message):
                     return
+            self._ocr_model_router().report_success(model)
             self._handle_ocr_result(prepared.image, invoice_id, ocr_result.canonical)
+            if self._ocr_model_router().is_fallback(model):
+                self.statusBar().showMessage(
+                    f"Ảnh “{image.original_name}” do model dự phòng {model} nhận "
+                    "diện; hãy kiểm tra kỹ kết quả.",
+                    8000,
+                )
 
         def failed(message: str) -> None:
             self._set_ocr_running(False)
@@ -3254,36 +3164,56 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                 )
                 return
             summary = message.strip()[:OCR_MESSAGE_LIMIT] or "Lỗi không xác định."
-            save_error = self._persist_disabled_ocr_key(api_key)
+            save_error = self._record_single_ocr_failure(api_key, model, summary)
             if self._retry_single_ocr(current_image, attempted, summary):
                 return
             if save_error:
                 summary = f"{summary}\n{save_error}"
             self._update_image_ocr_state(image.id, "error", message=summary)
-            QMessageBox.warning(self, "Không thể nhận diện", summary)
+            QMessageBox.warning(
+                self, "Không thể nhận diện", self._with_overload_hint(summary)
+            )
 
         self._start_background(work, succeeded, failed)
+
+    def _record_single_ocr_failure(self, api_key: str, model: str, message: str) -> str:
+        """Báo lỗi cho router rồi chỉ ghi key vào cấu hình nếu chính key bị từ chối."""
+        config = self._ocr_config
+        active = config.active_api_keys if config is not None else ()
+        self._ocr_model_router().report(model, api_key, message, active)
+        return self._persist_rejected_ocr_key(api_key, message)
 
     def _retry_single_ocr(
         self,
         image: InvoiceImage,
-        attempted_keys: set[str],
+        attempted: set[tuple[str, str]],
         message: str,
     ) -> bool:
         config = self._ocr_config
-        if config is None or not any(
-            key not in attempted_keys for key in config.active_api_keys
+        kind = classify_failure(message)
+        if kind is FailureKind.BAD_REQUEST:
+            # Lỗi do nội dung ảnh: key/model khác cũng lỗi y như vậy.
+            return False
+        if (
+            kind in (FailureKind.SERVER_ERROR, FailureKind.NETWORK)
+            and len(attempted) >= SINGLE_TRANSIENT_ATTEMPTS
         ):
+            return False
+        if config is None or first_untried_pair(
+            self._ocr_model_router().available_models(),
+            config.active_api_keys,
+            attempted,
+        ) is None:
             return False
         self._update_image_ocr_state(
             image.id,
             "processing",
-            message="Đang thử lại bằng API key khác.",
+            message="Đang thử lại bằng API key hoặc model khác.",
         )
         self.statusBar().showMessage(
-            f"{message[:120]} • đang thử key khác cho “{image.original_name}”…"
+            f"{message[:120]} • đang thử key/model khác cho “{image.original_name}”…"
         )
-        self._run_ocr(image, config, attempted_keys)
+        self._run_ocr(image, config, attempted)
         return True
 
     def _apply_saved_ocr_payload(
@@ -3647,7 +3577,9 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
     def _set_sidebar_visible(self, visible: bool) -> None:
         if not visible and self.sidebar.isVisible():
-            self._sidebar_width = max(250, self.sidebar.width())
+            self._sidebar_width = max(
+                self._sidebar_width_bounds()[0], self.sidebar.width()
+            )
         self.sidebar.setVisible(visible)
 
         self.toggle_sidebar_action.blockSignals(True)
@@ -3657,12 +3589,43 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
 
         self._apply_splitter_proportions()
 
+    def _compact_layout(self) -> bool:
+        if self._layout_mode == LAYOUT_COMPACT:
+            return True
+        if self._layout_mode == LAYOUT_FULL:
+            return False
+        return self.width() <= NARROW_WINDOW_WIDTH
+
+    def _set_layout_mode(self, mode: str) -> None:
+        if mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+        try:
+            self.ui_settings_store.save_layout_mode(mode)
+        except OSError as error:
+            QMessageBox.warning(self, "Không thể lưu cài đặt giao diện", str(error))
+        self.editor.set_layout_mode(mode)
+        self._was_narrow = self._compact_layout()
+        self._apply_splitter_proportions()
+
+    def _sidebar_width_bounds(self) -> tuple[int, int]:
+        # Màn hình hẹp: thanh bên nhỏ lại để dành chỗ cho bảng nhập liệu.
+        if self._compact_layout():
+            return 210, 260
+        return 250, 390
+
     def _apply_splitter_proportions(self) -> None:
         total_width = max(1, self.splitter.width() - 2 * self.splitter.handleWidth())
-        table_ratio = 0.62 if self.width() <= 1366 else 0.60
+        narrow = self._compact_layout()
+        table_ratio = 0.68 if narrow else 0.62 if self.width() <= 1366 else 0.60
+        minimum, maximum = self._sidebar_width_bounds()
+        self.sidebar.setMinimumWidth(minimum)
+        self.sidebar.setMaximumWidth(maximum)
 
         if self.sidebar.isVisible():
-            sidebar_width = min(390, max(250, self._sidebar_width))
+            sidebar_width = min(maximum, max(minimum, self._sidebar_width))
+            if narrow:
+                sidebar_width = minimum
             available = max(1, total_width - sidebar_width)
             table_width = round(available * table_ratio)
             self.splitter.setSizes(
@@ -3821,9 +3784,8 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
         if self._ocr_image_id is not None:
             image_ids.add(self._ocr_image_id)
         self._bulk_ocr_id = None
-        self._bulk_ocr_queue.clear()
-        self._bulk_ocr_reserve_keys.clear()
-        self._bulk_ocr_busy_keys.clear()
+        if self._bulk is not None:
+            self._bulk.clear()
         self._ocr_running_image_ids.clear()
         self._set_ocr_running(False)
         for image_id in image_ids:
@@ -3840,6 +3802,13 @@ class MainWindow(ImageEditControllerMixin, BackgroundDispatchMixin, QMainWindow)
                         "pending",
                         message="Nhận dạng OCR bị hủy do đóng ứng dụng; hãy chạy lại.",
                     )
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        narrow = self._compact_layout()
+        if narrow != getattr(self, "_was_narrow", None):
+            self._was_narrow = narrow
+            QTimer.singleShot(0, self._apply_splitter_proportions)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if (

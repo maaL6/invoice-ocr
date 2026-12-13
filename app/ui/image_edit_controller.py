@@ -15,7 +15,7 @@ class EditableImage(Protocol):
 
 
 class ImageEditControllerMixin:
-    """Máy trạng thái chỉnh ảnh dùng chung cho MainWindow và OcrLabWindow.
+    """Máy trạng thái chỉnh ảnh dùng cho MainWindow.
 
     Lớp sử dụng phải có sẵn ``image_viewer`` (ImageViewer), các thuộc tính
     ``_selected_image``, ``_editing_image``, ``_edit_recipe``,
@@ -25,7 +25,7 @@ class ImageEditControllerMixin:
     Hành vi lưu/hủy/khôi phục vẫn nằm riêng ở từng cửa sổ.
     """
 
-    # Thông điệp bước tìm vùng giấy; OcrLabWindow ghi đè cho ngữ cảnh riêng.
+    # Thông điệp bước tìm vùng giấy; lớp dùng có thể ghi đè.
     _DETECT_BUSY_MESSAGE = "Đang tìm vùng giấy…"
     _DETECT_DONE_MESSAGE = "Đã gợi ý bốn góc; hãy kéo lại nếu cần"
     _DETECT_DONE_TIMEOUT = 4000

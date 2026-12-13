@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from app.ocr.api_client import MAX_BATCH_IMAGES
 from app.ocr.models import ApiProfile
 
 
@@ -23,6 +24,8 @@ class OcrRunConfig:
     disabled_api_keys: tuple[str, ...]
     parallelism: int
     key_limit: int
+    fallback_models: tuple[str, ...]
+    batch_size: int
 
     def __init__(
         self,
@@ -33,6 +36,8 @@ class OcrRunConfig:
         disabled_api_keys: tuple[str, ...] | list[str] = (),
         parallelism: int = 3,
         key_limit: int = 5,
+        fallback_models: tuple[str, ...] | list[str] = (),
+        batch_size: int = 1,
     ) -> None:
         values = list(api_keys)
         if api_key.strip() and not values:
@@ -59,6 +64,27 @@ class OcrRunConfig:
         object.__setattr__(self, "disabled_api_keys", disabled)
         object.__setattr__(self, "parallelism", max(1, min(32, int(parallelism))))
         object.__setattr__(self, "key_limit", max(1, int(key_limit)))
+        primary = profile.model.strip()
+        fallbacks: list[str] = []
+        for model in fallback_models:
+            value = str(model).strip()
+            if value and value != primary and value not in fallbacks:
+                fallbacks.append(value)
+        object.__setattr__(self, "fallback_models", tuple(fallbacks))
+        object.__setattr__(
+            self, "batch_size", max(1, min(MAX_BATCH_IMAGES, int(batch_size)))
+        )
+
+    @property
+    def model_chain(self) -> tuple[str, ...]:
+        """Model chính rồi các model dự phòng theo thứ tự ưu tiên."""
+        primary = self.profile.model.strip()
+        return (*((primary,) if primary else ()), *self.fallback_models)
+
+    @property
+    def effective_batch_size(self) -> int:
+        """Số ảnh mỗi request; chỉ preset Gemini hỗ trợ gộp nhiều ảnh."""
+        return self.batch_size if self.profile.request_mode == "google_gemini" else 1
 
     @property
     def active_api_keys(self) -> tuple[str, ...]:
@@ -78,6 +104,8 @@ class OcrRunConfig:
             disabled_api_keys=disabled,
             parallelism=self.parallelism,
             key_limit=self.key_limit,
+            fallback_models=self.fallback_models,
+            batch_size=self.batch_size,
         )
 
 
@@ -219,12 +247,24 @@ class OcrSettingsStore:
             key_limit = int(decoded.get("key_limit", parallelism))
         except (TypeError, ValueError):
             key_limit = parallelism
+        fallback_value = decoded.get("fallback_models", [])
+        fallback_models = (
+            tuple(str(value) for value in fallback_value)
+            if isinstance(fallback_value, list)
+            else ()
+        )
+        try:
+            batch_size = int(decoded.get("batch_size", 1))
+        except (TypeError, ValueError):
+            batch_size = 1
         return OcrRunConfig(
             profile=profile,
             api_keys=api_keys,
             disabled_api_keys=disabled_api_keys,
             parallelism=parallelism,
             key_limit=key_limit,
+            fallback_models=fallback_models,
+            batch_size=batch_size,
         )
 
     def save(self, config: OcrRunConfig) -> None:
@@ -239,6 +279,8 @@ class OcrSettingsStore:
                     "key_limit": config.key_limit,
                     "api_keys": list(config.api_keys),
                     "disabled_api_keys": list(config.disabled_api_keys),
+                    "fallback_models": list(config.fallback_models),
+                    "batch_size": config.batch_size,
                 },
                 ensure_ascii=False,
                 indent=2,

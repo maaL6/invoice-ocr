@@ -8,8 +8,6 @@ from app.database.connection import Database
 from app.database.migrations import MIGRATIONS
 from app.database.repositories import InvoiceRepository
 from app.domain.invoice import InvoiceItem
-from app.ocr.models import OcrTableResult, OcrTableRow
-from app.ocr_lab.session_store import OcrSessionStore
 
 
 class InvoiceRepositoryTest(unittest.TestCase):
@@ -363,45 +361,6 @@ class LegacyOcrLabMigrationTest(unittest.TestCase):
             },
             document_columns,
         )
-
-    def test_session_store_round_trip_on_migrated_database(self) -> None:
-        image = self.root / "invoice.png"
-        image.write_bytes(b"anh-mau")
-        database = Database(self.root / "shared.sqlite3")
-        database.initialize()
-
-        store = OcrSessionStore(database)
-        store.ensure_image(image, "image-1")
-        result = OcrTableResult(
-            status="success",
-            document_date="26.7.2026",
-            rows=(OcrTableRow(1, description="Mực Epson 027"),),
-        )
-        store.save_state(
-            image,
-            document_date="26.7.2026",
-            note_text="Ghi chú lô",
-            original_result=result,
-            corrected_result=result,
-            raw_response="raw",
-            added_to_batch=True,
-        )
-        store.set_setting("company_name", "CÔNG TY TEST")
-
-        reopened = OcrSessionStore(database)
-        record = reopened.get(image)
-
-        self.assertIsNotNone(record)
-        self.assertEqual("Ghi chú lô", record.note_text)  # type: ignore[union-attr]
-        self.assertEqual(
-            "Mực Epson 027",
-            record.corrected_result().rows[0].description,  # type: ignore[union-attr]
-        )
-        self.assertTrue(record.added_to_batch)  # type: ignore[union-attr]
-        self.assertEqual("CÔNG TY TEST", reopened.get_setting("company_name"))
-        with database.connect() as connection:
-            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        self.assertEqual(len(MIGRATIONS), version)
 
     def test_version_five_database_upgrades_past_six(self) -> None:
         database = Database(self.root / "legacy.sqlite3")

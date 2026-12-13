@@ -220,6 +220,104 @@ class OcrConfigDialogTest(unittest.TestCase):
         self.assertEqual((), result.disabled_api_keys)
         self.assertEqual(("bad-key", "good-key"), result.active_api_keys)
 
+    def test_fallback_models_and_batch_size_round_trip_through_the_form(self) -> None:
+        preset = next(
+            p for p in built_in_profiles() if p.request_mode == "google_gemini"
+        )
+        current = OcrRunConfig(
+            profile=replace(preset, model="gemini-3.8-flash"),
+            api_keys=("k1",),
+            fallback_models=("gemini-3.7-flash", "gemini-3.6-flash"),
+            batch_size=3,
+        )
+        dialog = self._dialog(current=current)
+
+        self.assertEqual(
+            "gemini-3.7-flash\ngemini-3.6-flash",
+            dialog.fallback_models.toPlainText(),
+        )
+        self.assertEqual(3, dialog.batch_size.value())
+        dialog.fallback_models.setPlainText(
+            "gemini-3.7-flash\n\n  gemini-3.7-flash \ngemini-3.8-flash\nm-x"
+        )
+        dialog.batch_size.setValue(4)
+        self._click_save(dialog)
+
+        result = dialog.result_config()
+        assert result is not None
+        # Bỏ dòng trống, trùng lặp và trùng với model chính.
+        self.assertEqual(("gemini-3.7-flash", "m-x"), result.fallback_models)
+        self.assertEqual(4, result.batch_size)
+
+    def test_batch_size_is_limited_to_four_images(self) -> None:
+        dialog = self._dialog()
+        self.assertEqual(4, dialog.batch_size.maximum())
+        self.assertEqual(1, dialog.batch_size.minimum())
+
+
+class OcrRunConfigBatchTests(unittest.TestCase):
+    def _gemini(self) -> ApiProfile:
+        return next(p for p in built_in_profiles() if p.request_mode == "google_gemini")
+
+    def test_defaults_keep_the_previous_single_image_behaviour(self) -> None:
+        config = OcrRunConfig(profile=self._gemini(), api_keys=("k",))
+        self.assertEqual((), config.fallback_models)
+        self.assertEqual(1, config.batch_size)
+        self.assertEqual(1, config.effective_batch_size)
+
+    def test_batch_size_is_clamped_and_only_applies_to_gemini(self) -> None:
+        gemini = OcrRunConfig(profile=self._gemini(), api_keys=("k",), batch_size=99)
+        self.assertEqual(4, gemini.batch_size)
+        self.assertEqual(4, gemini.effective_batch_size)
+        self.assertEqual(
+            1,
+            OcrRunConfig(
+                profile=self._gemini(), api_keys=("k",), batch_size=0
+            ).batch_size,
+        )
+        other = next(p for p in built_in_profiles() if p.request_mode == "multipart")
+        self.assertEqual(
+            1, OcrRunConfig(profile=other, api_keys=("k",), batch_size=4).effective_batch_size
+        )
+
+    def test_model_chain_starts_with_primary_and_skips_duplicates(self) -> None:
+        profile = replace(self._gemini(), model="m-8")
+        config = OcrRunConfig(
+            profile=profile,
+            api_keys=("k",),
+            fallback_models=(" m-7 ", "m-8", "m-7", "", "m-6"),
+        )
+        self.assertEqual(("m-7", "m-6"), config.fallback_models)
+        self.assertEqual(("m-8", "m-7", "m-6"), config.model_chain)
+
+    def test_settings_file_round_trip_and_old_files_still_load(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ocr_settings.json"
+            store = OcrSettingsStore(path, credential_store=_MemoryCredentialStore())
+            config = OcrRunConfig(
+                profile=replace(
+                    self._gemini(),
+                    id="production-google_gemini",
+                    model="m-8",
+                    built_in=False,
+                ),
+                api_keys=("k1",),
+                fallback_models=("m-7",),
+                batch_size=4,
+            )
+            store.save(config)
+            decoded = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(["m-7"], decoded["fallback_models"])
+            self.assertEqual(4, decoded["batch_size"])
+            self.assertEqual(config, store.load())
+
+            del decoded["fallback_models"], decoded["batch_size"]
+            path.write_text(json.dumps(decoded), encoding="utf-8")
+            old = store.load()
+            assert old is not None
+            self.assertEqual((), old.fallback_models)
+            self.assertEqual(1, old.batch_size)
+
 
 class OcrSettingsStoreTest(unittest.TestCase):
     def test_api_keys_are_written_to_json_and_can_be_exported(self) -> None:

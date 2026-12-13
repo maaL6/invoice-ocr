@@ -6,9 +6,13 @@ from email.message import Message
 from unittest.mock import patch
 
 from app.ocr.api_client import (
+    BatchImage,
     OcrApiClient,
+    OcrApiError,
     derive_google_models_endpoint,
     derive_models_endpoint,
+    is_key_rejected_error,
+    is_model_overloaded_error,
 )
 from app.ocr.models import ApiProfile, built_in_profiles, mime_type_for_path
 
@@ -405,3 +409,153 @@ class MimeTypeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeyRejectedErrorTests(unittest.TestCase):
+    def test_auth_failures_mean_the_key_itself_is_bad(self) -> None:
+        for message in (
+            "API trả HTTP 401: unauthorized",
+            "API trả HTTP 403: PERMISSION_DENIED",
+            'API trả HTTP 400: {"error": {"status": "INVALID_ARGUMENT", '
+            '"message": "API key not valid. Please pass a valid API key."}}',
+            "API trả HTTP 400: API_KEY_INVALID",
+            "API trả HTTP 400: API key expired. Please renew the API key.",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(is_key_rejected_error(message))
+
+    def test_transient_failures_never_blame_the_key(self) -> None:
+        for message in (
+            "API trả HTTP 429: RESOURCE_EXHAUSTED",
+            "API trả HTTP 500",
+            "API trả HTTP 503: model is overloaded",
+            "API trả HTTP 400: Unable to process input image",
+            "API không phản hồi trong 90 giây.",
+            "Không thể kết nối endpoint: [Errno 8] nodename nor servname",
+            "Kết quả API không hợp lệ",
+            "",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(is_key_rejected_error(message))
+
+
+class ModelOverloadedErrorTests(unittest.TestCase):
+    def test_detects_high_demand_and_rate_limit(self) -> None:
+        for message in (
+            'API trả HTTP 503: {"error":{"message":"gemini-3.5-flash is currently '
+            'experiencing high demand, spikes in demand are usually temporary.",'
+            '"code":"service_unavailable"}}',
+            "API trả HTTP 503",
+            "API trả HTTP 429: RESOURCE_EXHAUSTED",
+            "The model is overloaded. Please try again later.",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(is_model_overloaded_error(message))
+
+    def test_other_errors_are_not_overload(self) -> None:
+        for message in (
+            "API trả HTTP 401: unauthorized",
+            "API trả HTTP 500",
+            "API không phản hồi trong 90 giây.",
+            "",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(is_model_overloaded_error(message))
+
+
+def _gemini_payload(results: list[dict]) -> bytes:
+    text = json.dumps({"results": results}, ensure_ascii=False)
+    return json.dumps(
+        {"steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}]}
+    ).encode("utf-8")
+
+
+def _table(index: int, *names: str) -> dict:
+    return {
+        "image_index": index,
+        "schema_version": "invoice-table/1.0",
+        "status": "success",
+        "rows": [
+            {"line_number": n + 1, "description": name, "actual_quantity": "1"}
+            for n, name in enumerate(names)
+        ],
+    }
+
+
+class BatchRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.profile = next(
+            p for p in built_in_profiles() if p.request_mode == "google_gemini"
+        )
+        self.images = [
+            BatchImage("a.jpg", b"AAA"),
+            BatchImage("b.jpg", b"BBB"),
+            BatchImage("c.jpg", b"CCC"),
+        ]
+
+    def _run(self, results: list[dict], captured: dict | None = None):
+        def fake_urlopen(request, timeout=None):
+            if captured is not None:
+                captured["body"] = json.loads(bytes(request.data).decode("utf-8"))
+                captured["timeout"] = timeout
+                captured["key"] = request.get_header("X-goog-api-key")
+            return _FakeResponse(_gemini_payload(results))
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            return OcrApiClient().run_batch(
+                self.profile, self.images, api_key="secret", prompt="Đọc bảng"
+            )
+
+    def test_returns_one_result_per_image_in_sent_order(self) -> None:
+        captured: dict = {}
+        # API trả lộn thứ tự: kết quả phải được ghép lại theo image_index.
+        results = self._run(
+            [_table(3, "c1"), _table(1, "a1", "a2"), _table(2, "b1")], captured
+        )
+
+        self.assertEqual(
+            [["a1", "a2"], ["b1"], ["c1"]],
+            [[r.description for r in item.canonical.rows] for item in results],
+        )
+        body = captured["body"]
+        images = [part for part in body["input"] if part["type"] == "image"]
+        self.assertEqual(3, len(images))
+        self.assertEqual("QUFB", images[0]["data"])
+        self.assertEqual("secret", captured["key"])
+        self.assertEqual("Đọc bảng", body["system_instruction"])
+        self.assertEqual(
+            "array", body["response_format"]["schema"]["properties"]["results"]["type"]
+        )
+        item_props = body["response_format"]["schema"]["properties"]["results"][
+            "items"
+        ]["properties"]
+        self.assertIn("image_index", item_props)
+        self.assertIn("rows", item_props)
+
+    def test_timeout_scales_with_the_number_of_images(self) -> None:
+        captured: dict = {}
+        self._run([_table(1, "a"), _table(2, "b"), _table(3, "c")], captured)
+        self.assertEqual(self.profile.timeout_seconds * 3, captured["timeout"])
+
+    def test_missing_image_fails_the_whole_group(self) -> None:
+        with self.assertRaisesRegex(OcrApiError, "thiếu ảnh"):
+            self._run([_table(1, "a"), _table(3, "c")])
+
+    def test_duplicate_or_unknown_index_fails_the_whole_group(self) -> None:
+        with self.assertRaisesRegex(OcrApiError, "lệch ảnh"):
+            self._run([_table(1, "a"), _table(1, "a"), _table(2, "b"), _table(3, "c")])
+        with self.assertRaisesRegex(OcrApiError, "lệch ảnh"):
+            self._run([_table(1, "a"), _table(2, "b"), _table(9, "z")])
+
+    def test_only_google_gemini_supports_batches(self) -> None:
+        profile = next(p for p in built_in_profiles() if p.request_mode == "multipart")
+        with self.assertRaises(ValueError):
+            OcrApiClient().run_batch(profile, self.images, api_key="k", prompt="p")
+
+    def test_rejects_empty_and_oversized_groups(self) -> None:
+        with self.assertRaises(ValueError):
+            OcrApiClient().run_batch(self.profile, [], api_key="k", prompt="p")
+        with self.assertRaises(ValueError):
+            OcrApiClient().run_batch(
+                self.profile, self.images * 3, api_key="k", prompt="p"
+            )
