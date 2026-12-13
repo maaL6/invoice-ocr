@@ -131,7 +131,7 @@ class OcrConfigDialogTest(unittest.TestCase):
         profile, api_key = self.api_client.calls[0]
         self.assertEqual("google_gemini", profile.request_mode)
         self.assertEqual("key-abc", api_key)
-        self.assertEqual("gemini-3.5-flash", dialog.model.currentText())
+        self.assertEqual("gemini-3.8-flash", dialog.model.currentText())
         self.assertEqual(3, dialog.model.count())
 
     def test_connection_checks_every_configured_api_key(self) -> None:

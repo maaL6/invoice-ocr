@@ -346,7 +346,7 @@ def built_in_profiles() -> tuple[ApiProfile, ...]:
             name="Google AI (Gemini)",
             request_mode="google_gemini",
             endpoint="https://generativelanguage.googleapis.com/v1beta/interactions",
-            model="gemini-3.5-flash",
+            model="gemini-3.8-flash",
             prompt_role="system",
             api_key_header="x-goog-api-key",
             api_key_prefix="",

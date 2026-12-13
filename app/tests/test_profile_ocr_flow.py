@@ -554,7 +554,8 @@ class ProfileOcrFlowTest(unittest.TestCase):
         warning.assert_called_once()
         text = warning.call_args.args[2]
         self.assertIn("đổi sang model khác", text)
-        self.assertIn("gemini-3.5-flash", text)
+        # Thông báo nêu đúng model đang cấu hình, không gắn cứng theo tên model.
+        self.assertIn(profile.model, text)
 
     # ---- gộp ảnh và tự đổi model -------------------------------------------
     def _import_many(self, count: int, prefix: str = "grp") -> list[Path]:
